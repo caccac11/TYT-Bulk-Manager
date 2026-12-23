@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TYT Bulk Manager
 // @namespace    https://github.com/caccac11/TYT-Bulk-Manager
-// @version      1.6.5
+// @version      1.9.0
 // @description  Quản lý truyện và chương TYT: nhập/xuất TXT, cập nhật, Retry riêng chương lỗi, đổi tên, đánh số và thống kê doanh thu.
 // @author       Gin Kai
 // @homepageURL  https://github.com/caccac11/TYT-Bulk-Manager
@@ -21,9 +21,12 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.6.5';
+  const VERSION = '1.9.0';
+  const HISTORY_KEY = 'tytb_transfer_history_v1';
   const MAX_CHAPTER_NUMBER = 9999;
   const MAX_MULTI = 10;
+  const QUEUE_PAGE_SIZE = 150;
+  const SLICE_MS = 16;
   const CACHE_TTL = 60 * 1000;
   const CACHE_MAX_ENTRIES = 100;
   const ID_RE = /^[0-9a-f]{24}$/i;
@@ -72,10 +75,12 @@
     storyId: '',
     storyTitle: '',
     files: [],
+    queuePage: 1,
     chapters: [],
     chapterMeta: null,
     earnings: new Map(),
     wallet: null,
+    walletAt: 0,
     editCache: new Map(),
     txtRetryJobs: new Map(),
     busy: false,
@@ -89,7 +94,9 @@
   function loadConfig() {
     try {
       const saved = GM_getValue('tyt_bulk_browser_config', {});
-      return { ...defaults, ...(saved && typeof saved === 'object' ? saved : {}) };
+      const cfg = { ...defaults, ...(saved && typeof saved === 'object' ? saved : {}) };
+      cfg.writeDelay = Math.max(defaults.writeDelay, Number(cfg.writeDelay) || 0);
+      return cfg;
     } catch (_) {
       return { ...defaults };
     }
@@ -278,57 +285,107 @@ ${friendlyError(error)}`);
     }
   }
 
-  const backgroundTimer = (() => {
+  const scheduleTimer = (() => {
     let worker = null;
     let seq = 0;
     const pending = new Map();
+    let url;
     try {
-      const blob = new Blob([`self.onmessage = event => {
-        const data = event.data || {};
-        setTimeout(() => self.postMessage(data.id), Math.max(0, Number(data.ms) || 0));
-      };`], { type: 'text/javascript' });
-      const workerUrl = URL.createObjectURL(blob);
-      worker = new Worker(workerUrl);
-      URL.revokeObjectURL(workerUrl);
-      worker.onmessage = event => {
-        const resolve = pending.get(event.data);
-        if (!resolve) return;
-        pending.delete(event.data);
-        resolve();
+      url = URL.createObjectURL(new Blob([`
+        const timers = new Map();
+        self.onmessage = ({ data: { id, ms } }) => {
+          if (ms == null) {
+            clearTimeout(timers.get(id));
+            timers.delete(id);
+            return;
+          }
+          timers.set(id, setTimeout(() => {
+            timers.delete(id);
+            self.postMessage(id);
+          }, ms));
+        };`], { type: 'text/javascript' }));
+      worker = new Worker(url);
+      worker.onmessage = ({ data: id }) => {
+        const job = pending.get(id);
+        if (!job) return;
+        pending.delete(id);
+        job.callback();
       };
       worker.onerror = () => {
+        worker?.terminate();
         worker = null;
-        for (const resolve of pending.values()) resolve();
+        for (const job of pending.values()) {
+          job.local = setTimeout(job.callback, Math.max(0, job.due - Date.now()));
+        }
         pending.clear();
       };
     } catch (_) {
       worker = null;
+    } finally {
+      if (url) URL.revokeObjectURL(url);
     }
-    return ms => {
-      const wait = Math.max(0, Number(ms) || 0);
-      if (!worker) return new Promise(resolve => setTimeout(resolve, wait));
-      return new Promise(resolve => {
-        const id = ++seq;
-        pending.set(id, resolve);
-        worker.postMessage({ id, ms: wait });
-      });
+    return (callback, delay) => {
+      const ms = Math.max(0, Number(delay) || 0);
+      if (!worker) {
+        const local = setTimeout(callback, ms);
+        return () => clearTimeout(local);
+      }
+      const id = ++seq;
+      const job = { callback, due: Date.now() + ms, local: null };
+      pending.set(id, job);
+      worker.postMessage({ id, ms });
+      return () => {
+        if (pending.delete(id)) worker?.postMessage({ id });
+        if (job.local != null) clearTimeout(job.local);
+      };
     };
   })();
 
-  function sleep(ms) { return backgroundTimer(ms); }
-  function yieldBrowser() {
+  // Có thể bấm Hủy trong thời gian chờ hạn mức hoặc chờ thử lại.
+  const sleepers = new Set();
+  function sleep(ms) {
+    if (state.cancelled) return Promise.resolve();
     return new Promise(resolve => {
-      if (typeof MessageChannel === 'function') {
-        const channel = new MessageChannel();
-        channel.port1.onmessage = () => resolve();
-        channel.port2.postMessage(0);
-      } else {
-        queueMicrotask(resolve);
-      }
+      const finish = () => {
+        cancel();
+        sleepers.delete(finish);
+        resolve();
+      };
+      const cancel = scheduleTimer(finish, ms);
+      sleepers.add(finish);
     });
   }
+
+  function yieldBrowser() {
+    return new Promise(resolve => {
+      if (typeof MessageChannel !== 'function') { setTimeout(resolve, 0); return; }
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        channel.port2.close();
+        resolve();
+      };
+      channel.port2.postMessage(0);
+    });
+  }
+
   function clamp(n, min, max) { return Math.max(min, Math.min(max, Number(n) || 0)); }
-  function escHtml(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function escHtml(s) {
+    const text = String(s ?? '');
+    if (!/[&<>"']/.test(text)) return text;
+    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  // Độ dài sau normSpace, không tạo thêm một bản sao nội dung chương.
+  function visibleTxtLength(text) {
+    const s = text.trim();
+    const runs = /\s{2,}/g;
+    let size = s.length, match;
+    while ((match = runs.exec(s)) !== null) size -= match[0].length - 1;
+    return size;
+  }
+
   function normSpace(s) { return String(s ?? '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim(); }
   function parseHtml(text) { return new DOMParser().parseFromString(String(text || ''), 'text/html'); }
   function naturalKey(s) { return String(s).split(/(\d+)/).map(x => /^\d+$/.test(x) ? Number(x) : x.toLocaleLowerCase('vi')); }
@@ -344,34 +401,137 @@ ${friendlyError(error)}`);
     return 0;
   }
   function moneyInt(s) { return Number(String(s || '').replace(/[^0-9-]/g, '')) || 0; }
-  function fmtMoney(n) { return new Intl.NumberFormat('vi-VN').format(Number(n) || 0) + ' đ'; }
+  const moneyFormat = new Intl.NumberFormat('vi-VN');
+  const logTimeFormat = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  function fmtMoney(n) { return moneyFormat.format(Number(n) || 0) + ' đ'; }
   function safeName(s, fallback='TYT') {
     const out = normSpace(s).replace(/[\\/:*?"<>|]+/g, '_').replace(/[. ]+$/g, '').slice(0, 120);
     return out || fallback;
   }
-  function visibleTextLength(html) { return normSpace(parseHtml(`<body>${html || ''}</body>`).body.textContent).length; }
   function currentStoryIdFromUrl() { return (location.pathname.match(STORY_RE) || [])[1] || ''; }
 
+  // Các ngưỡng cục bộ là khoảng nghỉ tối thiểu, không phải hạn mức do TYT
+  // công bố. Khi có tín hiệu từ máy chủ luôn chọn điều kiện chặt hơn.
+  const RATE_KEY = 'tytb_request_timing_v1';
   const startLocks = new Map();
-  const lastStart = new Map();
-  async function throttle(bucket, interval) {
+  const localTiming = {};
+  let sharedTiming = false;
+  try { sharedTiming = !!(navigator.locks?.request && window.localStorage); } catch (_) {}
+
+  // Đồng bộ giữa các tab cùng nguồn nếu trình duyệt hỗ trợ. Chỉ lưu các
+  // mốc thời gian và mức giảm tốc, không lưu truyện, chương hay phiên.
+  async function withTiming(fn) {
+    if (!sharedTiming) return fn(localTiming);
+    let entered = false;
+    try {
+      return await navigator.locks.request(RATE_KEY, () => {
+        entered = true;
+        try {
+          const saved = JSON.parse(window.localStorage.getItem(RATE_KEY) || '{}');
+          for (const key of ['last', 'read-edit', 'read-list', 'default', 'earning', 'write',
+            'until', 'slowUntil', 'factor', 'quotaUntil', 'quotaGap']) {
+            if (Number.isFinite(saved?.[key])) localTiming[key] = saved[key];
+          }
+        } catch (_) { sharedTiming = false; }
+        const result = fn(localTiming);
+        if (sharedTiming) {
+          try { window.localStorage.setItem(RATE_KEY, JSON.stringify(localTiming)); }
+          catch (_) { sharedTiming = false; }
+        }
+        return result;
+      });
+    } catch (error) {
+      if (entered) throw error;
+      sharedTiming = false;
+      return fn(localTiming);
+    }
+  }
+
+  function serverDelay(value, serverTime, reset = false) {
+    if (!value || !String(value).trim()) return 0;
+    const n = Number(value);
+    if (Number.isFinite(n)) {
+      if (n < 0) return 0;
+      // Reset có thể dùng thời điểm Unix hoặc số giây còn lại.
+      if (reset && n >= 1e9) return Math.max(0, (n >= 1e12 ? n : n * 1000) - serverTime);
+      return Number.isSafeInteger(Math.ceil(n * 1000)) ? Math.ceil(n * 1000) : 0;
+    }
+    const date = Date.parse(value);
+    return Number.isFinite(date) ? Math.max(0, date - serverTime) : 0;
+  }
+
+  // Gọi ngay khi nhận header, trước cả lúc đọc xong nội dung phản hồi.
+  async function observeTiming(response) {
+    const header = name => response.headers?.get?.(name) ?? null;
+    const status = response.status;
+    const retry = header('Retry-After');
+    const remaining = header('RateLimit-Remaining') ?? header('X-RateLimit-Remaining');
+    const limited = status === 429 || status === 503;
+    if (!limited && !retry && remaining == null) return;
+    const clock = Date.parse(header('Date')) || Date.now();
+    const retryMs = serverDelay(retry, clock);
+    const resetMs = serverDelay(header('RateLimit-Reset') ?? header('X-RateLimit-Reset'), clock, true);
+    const left = remaining != null && /^\d+$/.test(remaining.trim()) ? Number(remaining) : null;
+    const pause = limited || left === 0 || retryMs > 0;
+    if (!pause && !(left > 0 && resetMs > 0)) return;
+    const pausedMs = await withTiming(t => {
+      const now = Date.now();
+      if (left > 0 && resetMs > 0) {
+        if (!(t.quotaUntil > now)) t.quotaGap = 0;
+        t.quotaGap = Math.max(t.quotaGap || 0, Math.ceil(resetMs / left));
+        t.quotaUntil = Math.max(t.quotaUntil || 0, now + resetMs);
+      }
+      if (!pause) return 0;
+      const factor = t.slowUntil > now ? Math.min(8, (t.factor || 1) * 2) : 2;
+      const advised = Math.max(retryMs, left === 0 || status === 429 ? resetMs : 0);
+      const fallback = status === 503 ? 3000 : 15000;
+      const wait = advised > 0 ? Math.max(1000, advised) : fallback * factor / 2;
+      t.until = Math.max(t.until || 0, now + wait + 250);
+      t.slowUntil = t.until + 60000;
+      t.factor = factor;
+      return t.until - now;
+    });
+    if (pausedMs) {
+      log(`TYT yêu cầu giảm tốc (HTTP ${status}). Tạm dừng gửi ít nhất ${Math.ceil(pausedMs / 1000)} giây, sau đó chạy chậm hơn.`, 'warn');
+    }
+  }
+
+  async function throttle(bucket, interval, dispatch) {
     const previous = startLocks.get(bucket) || Promise.resolve();
     let unlock;
     const mine = new Promise(resolve => { unlock = resolve; });
-    startLocks.set(bucket, previous.then(() => mine));
+    startLocks.set(bucket, mine);
     await previous;
     try {
-      const wait = Math.max(0, Number(interval) - (Date.now() - (lastStart.get(bucket) || 0)));
-      if (wait) await sleep(wait);
-      lastStart.set(bucket, Date.now());
+      while (true) {
+        if (state.cancelled) throw new Error('Đã hủy.');
+        const wait = await withTiming(t => {
+          if (state.cancelled) throw new Error('Đã hủy.');
+          const now = Date.now();
+          const factor = t.slowUntil > now ? t.factor || 2 : 1;
+          const quotaGap = t.quotaUntil > now ? t.quotaGap || 0 : 0;
+          const due = Math.max(t.until || 0,
+            (t.last || 0) + Math.max(60 * factor, quotaGap) + 3,
+            (t[bucket] || 0) + interval * factor);
+          if (due > now) return due - now;
+          dispatch();
+          t.last = t[bucket] = Date.now();
+          return 0;
+        });
+        if (wait <= 0) return;
+        if (wait >= 1000) setStatus(`Đang chờ nhịp gửi TYT, còn khoảng ${Math.ceil(wait / 1000)} giây…`);
+        // Kiểm tra lại sau mỗi lần chờ vì một luồng khác có thể vừa gặp 429.
+        await sleep(Math.min(wait, 30000));
+      }
     } finally {
+      if (startLocks.get(bucket) === mine) startLocks.delete(bucket);
       unlock();
     }
   }
 
   function requestBucket(url, method) {
     const u = String(url).toLowerCase();
-    if (method === 'POST') return ['write', state.cfg.writeDelay];
+    if (method === 'POST') return ['write', Math.max(defaults.writeDelay, Number(state.cfg.writeDelay) || 0)];
     // TYT hiện trả 404 nginx giả khi GET dồn quá nhanh. Tách bucket và đặt
     // khoảng nghỉ tối thiểu để không làm rơi nguyên trang/chương.
     if (u.includes('/chapters/') && /\/edit\/?(?:[?#].*)?$/.test(u)) return ['read-edit', Math.max(120, state.cfg.getDelay)];
@@ -392,8 +552,6 @@ ${friendlyError(error)}`);
 
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (state.cancelled) throw new Error('Đã hủy.');
-      await throttle(bucket, interval + Math.floor(Math.random() * 35));
-
       const headers = new Headers(options.headers || {});
       if (!headers.has('Accept')) {
         headers.set('Accept', options.ajax
@@ -402,30 +560,38 @@ ${friendlyError(error)}`);
       }
       if (options.ajax) headers.set('X-Requested-With', 'XMLHttpRequest');
 
+      const targetUrl = new URL(url, location.origin).href;
       const controller = new AbortController();
-      state.activeRequests.add(controller);
       const timeoutMs = Number(options.timeoutMs) || (method === 'POST' ? 60000 : 45000);
-      let finished = false;
-      let timedOut = false;
-
-      // Bộ đếm timeout nằm trong Web Worker, nhưng request vẫn là fetch cùng origin
-      // của chính Chrome. Nhờ vậy giữ được phiên Cloudflare/TLS của tab trình duyệt.
-      sleep(timeoutMs).then(() => {
-        if (finished) return;
-        timedOut = true;
-        try { controller.abort(); } catch (_) {}
-      });
-
+      let timedOut = false, cancelTimeout = null, sent;
       try {
-        const response = await fetch(new URL(url, location.origin).href, {
-          method,
-          body: options.body,
-          headers,
-          credentials: 'include',
-          cache: 'no-store',
-          redirect: 'follow',
-          signal: controller.signal,
+        await throttle(bucket, interval + Math.floor(Math.random() * 35) + 2, () => {
+          if (state.cancelled) throw new Error('Đã hủy.');
+          state.activeRequests.add(controller);
+          cancelTimeout = scheduleTimer(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs);
+          sent = fetch(targetUrl, {
+            method,
+            body: options.body,
+            headers,
+            credentials: 'include',
+            cache: 'no-store',
+            redirect: 'follow',
+            signal: controller.signal,
+          }).then(async response => {
+            await observeTiming(response);
+            return { response };
+          }).catch(error => ({ error }));
         });
+        // Không giữ khóa khi chờ phản hồi hay khi chuẩn bị nhóm tiếp theo.
+        if (!state.cancelled && options.onSent) {
+          try { options.onSent(); }
+          catch (error) { debugLog('Không chuẩn bị trước được, sẽ xử lý khi tới lượt.', error, 'warn'); }
+        }
+        const { response, error } = await sent;
+        if (error) throw error;
         const text = await response.text();
         const finalUrl = response.url || new URL(url, location.origin).href;
 
@@ -433,7 +599,7 @@ ${friendlyError(error)}`);
           throw new Error('Cloudflare đang yêu cầu challenge trong tab trình duyệt. Hãy tải lại trang TYT và hoàn tất kiểm tra rồi chạy lại.');
         }
         if (/id=["']body_login["']|href=["']\/login\b|>\s*Đăng\s*Nhập\s*</i.test(text)) {
-          throw new Error('Phiên đăng nhập đã hết. Hãy đăng nhập lại TYT trong chính tab Chrome này.');
+          throw Object.assign(new Error('Phiên đăng nhập đã hết. Hãy đăng nhập lại TYT trong chính tab Chrome này.'), { fatal: response.ok });
         }
         if (!response.ok) {
           const err = new Error(`HTTP ${response.status} ${method} ${finalUrl}: ${normSpace(parseHtml(text).body.textContent).slice(0, 400)}`);
@@ -450,25 +616,32 @@ ${friendlyError(error)}`);
         } else {
           lastErr = err;
         }
-        const retryable = attempt < retries && (!lastErr.status || retryStatuses.has(lastErr.status));
+        const retryable = attempt < retries && !lastErr.fatal && (!lastErr.status || retryStatuses.has(lastErr.status));
         if (!retryable) break;
-        const waitMs = Math.min(12000, retryBaseMs * (2 ** attempt) + Math.random() * 650);
-        await sleep(waitMs);
       } finally {
-        finished = true;
+        cancelTimeout?.();
         state.activeRequests.delete(controller);
       }
+      if (state.cancelled) throw new Error('Đã hủy.');
+      const waitMs = Math.min(12000, retryBaseMs * (2 ** attempt) + Math.random() * 650);
+      await sleep(waitMs);
     }
 
     throw lastErr || new Error('Không kết nối được TYT.');
   }
 
-  async function postForm(url, payload, referer = '') {
+  function formParams(payload) {
     const body = new URLSearchParams();
     Object.entries(payload || {}).forEach(([k, v]) => body.set(k, String(v ?? '')));
-    const { text } = await requestText(url, {
+    return body;
+  }
+
+  async function postForm(url, payload, referer = '', onSent = null) {
+    const body = typeof payload === 'string' ? payload : formParams(payload);
+    const { text, response } = await requestText(url, {
       method: 'POST',
       ajax: true,
+      onSent,
       body,
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -484,9 +657,9 @@ ${friendlyError(error)}`);
         if (d) msg += ` | ${d.slice(0, 800)}`;
       }
       if (!ok) throw new Error(msg);
-      return { ok: true, message: msg, data: obj };
+      return { ok: true, message: msg, data: obj, date: response.headers.get('Date') };
     }
-    if (/success|thành công|cập nhật xong/i.test(text)) return { ok: true, message: normSpace(parseHtml(text).body.textContent).slice(0, 300) || 'OK' };
+    if (/success|thành công|cập nhật xong/i.test(text)) return { ok: true, message: normSpace(parseHtml(text).body.textContent).slice(0, 300) || 'OK', date: response.headers.get('Date') };
     throw new Error(`Không đọc được JSON phản hồi: ${text.slice(0, 500)}`);
   }
 
@@ -496,7 +669,7 @@ ${friendlyError(error)}`);
     let cursor = 0, done = 0;
     async function runner() {
       while (true) {
-        if (state.cancelled) throw new Error('Đã hủy.');
+        if (state.cancelled) return;
         const i = cursor++;
         if (i >= arr.length) return;
         try { results[i] = await worker(arr[i], i); }
@@ -505,7 +678,9 @@ ${friendlyError(error)}`);
         if (onProgress) onProgress(done, arr.length, results[i], i);
       }
     }
-    await Promise.all(Array.from({ length: Math.min(Math.max(1, limit | 0), Math.max(1, arr.length)) }, runner));
+    // Chờ các luồng đang chạy kết thúc trước khi mở khóa giao diện.
+    await Promise.all(Array.from({ length: Math.min(Math.max(1, limit | 0), arr.length) }, runner));
+    if (state.cancelled) throw new Error('Đã hủy.');
     return results;
   }
 
@@ -554,7 +729,7 @@ ${friendlyError(error)}`);
     if (!clean) return;
     const now = new Date();
     const entry = {
-      time: now.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      time: logTimeFormat.format(now),
       timestamp: now.getTime(),
       message: clean,
       level,
@@ -641,14 +816,16 @@ ${friendlyError(error)}`);
 
   function setStatus(text) {
     const el = document.querySelector('#tytb-status');
-    if (el) el.textContent = text;
+    if (el && el.textContent !== text) el.textContent = text;
   }
   function setProgress(done, total) {
-    const pct = total ? Math.round(done * 100 / total) : 0;
-    const bar = document.querySelector('#tytb-progress-bar');
+    const pct = clamp(total ? Math.round(done * 100 / total) : 0, 0, 100);
     const txt = document.querySelector('#tytb-progress-text');
-    if (bar) bar.style.width = `${clamp(pct, 0, 100)}%`;
-    if (txt) txt.textContent = `${clamp(pct, 0, 100)}%`;
+    const label = `${pct}%`;
+    if (txt?.textContent === label) return;
+    const bar = document.querySelector('#tytb-progress-bar');
+    if (bar) bar.style.width = label;
+    if (txt) txt.textContent = label;
   }
   function requireStory() {
     if (!ID_RE.test(state.storyId)) throw new Error('Chưa chọn truyện.');
@@ -702,12 +879,16 @@ ${friendlyError(error)}`);
     document.querySelectorAll('#tytb-panel button[data-action], #tytb-panel input[type=file], #tytb-story').forEach(el => {
       if (el.id !== 'tytb-cancel') el.disabled = !!busy;
     });
+    document.querySelectorAll('#tytb-upload-start, #tytb-parse-number, #tytb-single-upload, #tytb-published').forEach(el => {
+      el.disabled = !!busy;
+    });
     document.querySelectorAll('#tytb-panel label.tytb-file-picker').forEach(label => {
       label.classList.toggle('disabled', !!busy);
     });
     const cancel = document.querySelector('#tytb-cancel');
     if (cancel) cancel.disabled = !busy;
     syncChapterPagerButtons();
+    syncQueuePager();
   }
 
   function extractMaxPage(doc) {
@@ -817,10 +998,10 @@ ${friendlyError(error)}`);
     return m ? Number(m[1].replace(/[^0-9]/g, '')) || null : null;
   }
 
+  const headerScores = new Map([['số',120],['stt',118],['số chương',116],['thứ tự',114],['chapter number',112],['number',108],['no',106],['#',104]]);
   function headerScore(s) {
     const v = normSpace(s).toLocaleLowerCase('vi').replace(/[:.\-]+$/g, '');
-    const exact = new Map([['số',120],['stt',118],['số chương',116],['thứ tự',114],['chapter number',112],['number',108],['no',106],['#',104]]);
-    if (exact.has(v)) return exact.get(v);
+    if (headerScores.has(v)) return headerScores.get(v);
     if (/số chương|chapter number|thứ tự/.test(v)) return 100;
     return -1;
   }
@@ -832,6 +1013,7 @@ ${friendlyError(error)}`);
     return n >= 1 && n <= MAX_CHAPTER_NUMBER ? n : null;
   }
 
+  const numberAttrs = ['data-number','data-chapter-number','data-order','data-chapter-order','data-stt'];
   function parseChapterRows(doc, pageNo) {
     const out = [];
     const seenRows = new Set();
@@ -860,10 +1042,11 @@ ${friendlyError(error)}`);
         const exactEditUrl = `${editUrlObj.pathname}${editUrlObj.search}`;
         const cells = [...tr.children].filter(x => /^(TD|TH)$/.test(x.tagName));
         let number = null, numberSource = '';
-        const attrs = ['data-number','data-chapter-number','data-order','data-chapter-order','data-stt'];
         for (const el of [tr, ...cells]) {
-          for (const key of attrs) {
-            const n = plainInt(el.getAttribute(key));
+          for (const key of numberAttrs) {
+            const raw = el.getAttribute(key);
+            if (raw == null) continue;
+            const n = plainInt(raw);
             if (n != null) { number = n; numberSource = 'row_field'; break; }
           }
           if (number != null) break;
@@ -872,7 +1055,7 @@ ${friendlyError(error)}`);
           cells.forEach(cell => {
             if (number != null) return;
             const label = cell.getAttribute('data-title') || cell.getAttribute('data-label') || cell.getAttribute('aria-label') || '';
-            if (headerScore(label) >= 70) { const n = plainInt(cell.textContent); if (n != null) { number = n; numberSource = 'labeled_cell'; } }
+            if (label && headerScore(label) >= 70) { const n = plainInt(cell.textContent); if (n != null) { number = n; numberSource = 'labeled_cell'; } }
           });
         }
         if (number == null && numberIndex != null && cells[numberIndex]) {
@@ -1093,7 +1276,6 @@ ${friendlyError(error)}`);
 
   function renderChapters() {
     const body = document.querySelector('#tytb-chapter-body');
-    const info = document.querySelector('#tytb-chapter-info');
     const pager = document.querySelector('#tytb-chapter-pager');
     const pagerText = document.querySelector('#tytb-chapter-page-info');
     if (!body) return;
@@ -1112,13 +1294,7 @@ ${friendlyError(error)}`);
         <td class="note">${escHtml(ch.note || '')}${retryHtml}</td></tr>`;
     }).join('');
 
-    const selectedCount = state.chapters.reduce((count, ch) => count + (ch.selected ? 1 : 0), 0);
-    if (info) {
-      const m = state.chapterMeta;
-      info.textContent = m
-        ? `${metrics.total} chương | đã chọn ${selectedCount} | trang nguồn ${m.loadedPages}/${m.detectedPages}${m.complete ? '' : ' | CHƯA TẢI ĐỦ'}${m.countMismatch ? ` | bộ đếm web: ${m.expected}` : ''}`
-        : (metrics.total ? `${metrics.total} chương | đã chọn ${selectedCount}` : 'Chưa tải');
-    }
+    renderChapterInfo();
 
     if (pager) pager.hidden = metrics.total <= metrics.pageSize;
     if (pagerText) {
@@ -1127,6 +1303,36 @@ ${friendlyError(error)}`);
         : '0 chương';
     }
     syncChapterPagerButtons(metrics);
+  }
+
+  function renderChapterInfo() {
+    const info = document.querySelector('#tytb-chapter-info');
+    const total = state.chapters.length;
+    const selectedCount = state.chapters.reduce((count, ch) => count + (ch.selected ? 1 : 0), 0);
+    if (info) {
+      const m = state.chapterMeta;
+      info.textContent = m
+        ? `${total} chương | đã chọn ${selectedCount} | trang nguồn ${m.loadedPages}/${m.detectedPages}${m.complete ? '' : ' | CHƯA TẢI ĐỦ'}${m.countMismatch ? ` | bộ đếm web: ${m.expected}` : ''}`
+        : (total ? `${total} chương | đã chọn ${selectedCount}` : 'Chưa tải');
+    }
+  }
+
+  function syncChapterSelection() {
+    // Giữ các dòng hiện có khi chỉ thay đổi đánh dấu. Nếu trang đã thay
+    // đổi, dựng lại bảng để không gắn dấu chọn vào chương khác.
+    const body = document.querySelector('#tytb-chapter-body');
+    const { start, end } = chapterViewMetrics();
+    if (state.busy || !body || body.rows.length !== end - start) return renderChapters();
+    const boxes = body.querySelectorAll('input.tytb-chk');
+    if (boxes.length !== end - start) return renderChapters();
+    for (let i = 0; i < boxes.length; i++) {
+      const ch = state.chapters[start + i];
+      if (body.rows[i].dataset.cid !== ch.chapterId) return renderChapters();
+      const box = boxes[i];
+      if (box.checked !== ch.selected) box.checked = ch.selected;
+      if (box.defaultChecked !== ch.selected) box.defaultChecked = ch.selected;
+    }
+    renderChapterInfo();
   }
 
   function parseFormFields(doc) {
@@ -1161,6 +1367,11 @@ ${friendlyError(error)}`);
     }
   }
 
+  // Dữ liệu trang sửa chỉ gồm giá trị đơn và một bảng fields chứa chuỗi.
+  function copyEditState(edit) {
+    return { ...edit, fields: { ...edit.fields } };
+  }
+
   function readCachedEditState(key) {
     const cached = state.editCache.get(key);
     if (!cached) return null;
@@ -1170,7 +1381,7 @@ ${friendlyError(error)}`);
     }
     state.editCache.delete(key);
     state.editCache.set(key, cached);
-    return structuredClone(cached);
+    return copyEditState(cached);
   }
 
   function extractEditState(html, ref, sourceUrl) {
@@ -1250,7 +1461,7 @@ ${friendlyError(error)}`);
           ref.editUrl = sourceUrl;
           const parsed = extractEditState(text, ref, sourceUrl);
           cacheEditState(key, parsed);
-          return structuredClone(parsed);
+          return copyEditState(parsed);
         } catch (err) {
           if (err?.status === 404) { last404 = err; continue; }
           throw err;
@@ -1271,8 +1482,9 @@ ${friendlyError(error)}`);
     // GET hàng nghìn trang sửa quá nhanh khiến TYT trả 404 nginx giả. Giới hạn 2
     // luồng và để requestText tự backoff/retry trước khi kết luận URL hỏng.
     const results = await mapLimit(chapters, Math.min(2, state.cfg.readWorkers), async ch => {
-      const edit = await getEditState(ch);
-      return { ok: true, ch, edit };
+      // Chỉ cần xác nhận đã đọc đủ. Cache giới hạn số bản giữ trong RAM.
+      await getEditState(ch);
+      return { ok: true };
     }, (d,t,r,i) => {
       setProgress(d,t); setStatus(`${status}: ${d}/${t}`);
       if (r?.error) {
@@ -1282,7 +1494,6 @@ ${friendlyError(error)}`);
     });
     const errors = results.filter(x => x?.ok === false || x?.error);
     if (errors.length) throw new Error(`Không tải được ${errors.length}/${chapters.length} trang sửa. Tác vụ đã dừng trước khi ghi dữ liệu.`);
-    return results.map(x => x.edit);
   }
 
   function comparableChapterText(html) {
@@ -1290,14 +1501,19 @@ ${friendlyError(error)}`);
   }
 
   async function verifyChapterUpdate(ref, expected, changedKeys) {
-    const expectedContent = changedKeys.has('content') ? comparableChapterText(expected.content) : '';
+    let expectedContent;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await sleep(500 * attempt);
       state.editCache.delete(editCacheKey(ref));
       const fresh = await getEditState(ref, true);
       const titleOk = !changedKeys.has('title') || fresh.title === expected.title;
       const numberOk = !changedKeys.has('number') || fresh.number === expected.number;
-      const contentOk = !changedKeys.has('content') || comparableChapterText(fresh.content) === expectedContent;
+      // Luôn đọc lại từ TYT. Chỉ cần chuẩn hóa HTML khi hai chuỗi khác nhau.
+      let contentOk = !changedKeys.has('content') || fresh.content === expected.content;
+      if (!contentOk) {
+        if (expectedContent === undefined) expectedContent = comparableChapterText(expected.content);
+        contentOk = comparableChapterText(fresh.content) === expectedContent;
+      }
       const publishedOk = !changedKeys.has('published') || String(fresh.published) === String(expected.published);
       if (titleOk && numberOk && contentOk && publishedOk) return fresh;
     }
@@ -1311,11 +1527,66 @@ ${friendlyError(error)}`);
     return /request bị treo|timeout|timed out|failed to fetch|networkerror|load failed|không kết nối/i.test(message);
   }
 
-  async function updateChapter(chapterOrId, changes) {
+  // Mỗi POST cập nhật cho phép chuẩn bị trước một chương. Tối đa một
+  // GET đọc trước đang chạy và hai kết quả chờ, cùng tuân thủ nhịp gửi.
+  // Không dùng cho Retry, đổi tên, đánh số, xóa hay đăng chương mới.
+  function txtEditReader(plans, workers) {
+    const enabled = workers >= 2 && workers < state.cfg.readWorkers;
+    const slots = new Map();
+    let cursor = 0, next = workers, credits = 0;
+    let active = null, stopped = false;
+
+    function startRead() {
+      if (active || stopped || state.cancelled || !credits || slots.size >= 2) return;
+      if (localTiming.slowUntil > Date.now() || localTiming.quotaUntil > Date.now()) return;
+      next = Math.max(next, cursor);
+      if (next >= plans.length) return;
+      const index = next++;
+      const ref = plans[index].ch;
+      credits--;
+      active = getEditState(ref).then(edit => ({ edit }), error => ({ error }));
+      slots.set(index, { ref, result: active });
+      active.then(result => {
+        active = null;
+        if (result.error) credits = 0;
+        else startRead();
+      });
+    }
+
+    return {
+      async read(ref) {
+        const index = cursor++;
+        const slot = slots.get(index);
+        if (!slot) {
+          if (index >= workers && credits) credits--;
+          return getEditState(ref);
+        }
+        slots.delete(index);
+        const result = await slot.result;
+        if (state.cancelled) throw new Error('Đã hủy.');
+        if (slot.ref !== ref) return getEditState(ref);
+        if (result.error) throw result.error;
+        if (Date.now() - result.edit.fetchedAt >= CACHE_TTL) return getEditState(ref);
+        return result.edit;
+      },
+      onSent() {
+        if (!enabled) return;
+        credits = Math.min(2, credits + 1);
+        startRead();
+      },
+      async finish() {
+        stopped = true;
+        if (active) await active;
+        slots.clear();
+      },
+    };
+  }
+
+  async function updateChapter(chapterOrId, changes, reader = null) {
     const ref = chapterRef(chapterOrId);
     // Không force GET ở đây. Nếu backup/preload vừa lấy edit-state thì dùng cache;
     // nếu chưa có cache, getEditState tự GET đúng một lần.
-    const edit = await getEditState(ref);
+    const edit = reader ? await reader.read(ref) : await getEditState(ref);
     const next = { ...edit, ...changes };
     next.title = normSpace(next.title);
     next.number = Number(next.number);
@@ -1330,7 +1601,7 @@ ${friendlyError(error)}`);
 
     let res;
     try {
-      res = await postForm(updateUrl, payload, edit.editUrl);
+      res = await postForm(updateUrl, payload, edit.editUrl, reader?.onSent);
     } catch (postError) {
       // POST không được retry tự động để tránh ghi trùng. Nếu lỗi mạng/timeout/5xx
       // có thể xảy ra sau khi server đã commit, GET xác minh trước khi báo thất bại.
@@ -1417,7 +1688,7 @@ ${friendlyError(error)}`);
     if (choice === 'cancel') return false;
     if (choice === 'backup') await createChapterBackup(rows, actionName);
     else log(`Đã bỏ qua sao lưu trước khi ${actionName}.`, 'warn');
-    return true;
+    return choice; // 'backup' hoặc 'skip'
   }
 
   async function deleteChapters() {
@@ -1455,8 +1726,10 @@ ${friendlyError(error)}`);
     if (!plans.length) { log('Tất cả chương đã đúng mẫu, không cần cập nhật.'); return; }
     const preview = plans.slice(0, 80).map(x => `${x.ch.number}: ${x.ch.title}\n   → ${x.title}`).join('\n');
     if (!await confirmModal('Đổi tên chương', `${plans.length} chương sẽ đổi tên:\n\n${preview}${plans.length > 80 ? '\n...' : ''}`, 'ĐỔI TÊN')) return;
-    if (!await prepareBackup(plans.map(x => x.ch), 'đổi tên chương')) return;
-    await preloadEditStates(plans.map(x => x.ch), 'Chuẩn bị đổi tên');
+    const backup = await prepareBackup(plans.map(x => x.ch), 'đổi tên chương');
+    if (!backup) return;
+    // Sao lưu đã đọc đủ mọi chương, không cần đọc trước thêm lần nữa.
+    if (backup !== 'backup') await preloadEditStates(plans.map(x => x.ch), 'Chuẩn bị đổi tên');
     let okCount = 0;
     const results = await mapLimit(plans, state.cfg.writeWorkers, async p => {
       await updateChapter(p.ch, { title: p.title });
@@ -1498,34 +1771,69 @@ ${friendlyError(error)}`);
     if (!plans.length) { log('Tất cả chương đã đúng số, không cần cập nhật.'); return; }
     const preview = plans.slice(0, 100).map(p => `${p.old} → ${p.target} | ${p.ch.title}`).join('\n');
     if (!await confirmModal('Đánh số lại', `${plans.length} chương sẽ đổi số. Script dùng thuật toán phụ thuộc an toàn, không tạo số trùng tạm thời.\n\n${preview}${plans.length > 100 ? '\n...' : ''}`, 'ĐÁNH SỐ LẠI')) return;
-    if (!await prepareBackup(plans.map(p => p.ch), 'đánh số lại')) return;
-    await preloadEditStates(plans.map(p => p.ch), 'Chuẩn bị đánh số');
+    const backup = await prepareBackup(plans.map(p => p.ch), 'đánh số lại');
+    if (!backup) return;
+    // Sao lưu đã đọc đủ mọi chương, không cần đọc trước thêm lần nữa.
+    if (backup !== 'backup') await preloadEditStates(plans.map(p => p.ch), 'Chuẩn bị đánh số');
 
     const occupied = new Set(state.chapters.filter(ch => Number.isInteger(ch.number)).map(ch => ch.number));
     const remaining = new Map(plans.map(p => [p.ch.chapterId, { ...p, current: p.old }]));
+    const byTarget = new Map([...remaining.values()].map(p => [p.target, p]));
+    const sources = new Set(plans.map(p => p.old));
+
+    // Hàng đợi ưu tiên theo số đích. Mỗi lần dời một chương chỉ giải phóng
+    // một số, nên không cần quét và sắp xếp lại toàn bộ kế hoạch.
+    const ready = [];
+    function enqueue(p) {
+      if (!p) return;
+      let i = ready.length;
+      while (i > 0) {
+        const parent = (i - 1) >> 1;
+        if (ready[parent].target <= p.target) break;
+        ready[i] = ready[parent];
+        i = parent;
+      }
+      ready[i] = p;
+    }
+    function popFirst() {
+      const first = ready[0];
+      const last = ready.pop();
+      if (ready.length) {
+        let i = 0;
+        while (2 * i + 1 < ready.length) {
+          let child = 2 * i + 1;
+          if (child + 1 < ready.length && ready[child + 1].target < ready[child].target) child++;
+          if (last.target <= ready[child].target) break;
+          ready[i] = ready[child];
+          i = child;
+        }
+        ready[i] = last;
+      }
+      return first;
+    }
+    for (const p of remaining.values()) if (!sources.has(p.target)) enqueue(p);
     let done = 0;
     while (remaining.size) {
       if (state.cancelled) throw new Error('Đã hủy.');
-      const sourceNums = new Set([...remaining.values()].map(p => p.current));
-      let ready = [...remaining.values()].filter(p => !sourceNums.has(p.target));
-      if (!ready.length) {
-        const temp = findTempNumber(occupied, new Set([...remaining.values()].map(p => p.target)));
-        if (temp == null) throw new Error('Không còn số tạm an toàn dưới 9999 để phá vòng phụ thuộc.');
-        const p = [...remaining.values()][0];
-        await updateChapter(p.ch, { number: temp });
-        occupied.delete(p.current); occupied.add(temp); p.current = temp;
-        p.ch.number = temp; p.ch.note = `Số tạm ${temp}`;
-        debugLog(`Dùng số tạm ${temp} khi đánh số lại`, p.ch);
-        continue;
+      const temporary = !ready.length;
+      const p = temporary ? remaining.values().next().value : popFirst();
+      const dest = temporary ? findTempNumber(occupied, byTarget) : p.target;
+      if (dest == null) throw new Error('Không còn số tạm an toàn dưới 9999 để phá vòng phụ thuộc.');
+      await updateChapter(p.ch, { number: dest });
+      const freed = p.current;
+      occupied.delete(freed);
+      occupied.add(dest);
+      p.current = p.ch.number = dest;
+      if (temporary) {
+        p.ch.note = `Số tạm ${dest}`;
+        debugLog(`Dùng số tạm ${dest} khi đánh số lại`, p.ch);
+      } else {
+        p.ch.note = 'Đã đánh số';
+        remaining.delete(p.ch.chapterId);
+        byTarget.delete(dest);
+        done++; setProgress(done, plans.length); setStatus(`Đánh số lại: ${done}/${plans.length}`);
       }
-      ready.sort((a,b) => a.target - b.target);
-      // Với chuỗi dồn số, chỉ có một bước thực sự độc lập. Chạy tuần tự để không tạo trùng.
-      const p = ready[0];
-      await updateChapter(p.ch, { number: p.target });
-      occupied.delete(p.current); occupied.add(p.target);
-      p.ch.number = p.target; p.ch.note = 'Đã đánh số';
-      remaining.delete(p.ch.chapterId);
-      done++; setProgress(done, plans.length); setStatus(`Đánh số lại: ${done}/${plans.length}`);
+      enqueue(byTarget.get(freed));
     }
     state.chapters.sort(chapterCompare);
     renderChapters();
@@ -1579,12 +1887,15 @@ ${friendlyError(error)}`);
     try { text = await file.text(); }
     catch (err) { throw new Error(`${file.name}: không đọc được TXT (${err?.message || err}).`); }
     if (state.cancelled) throw new Error('Đã hủy.');
-    text = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-    report(100, `đã đọc ${text.length.toLocaleString('vi-VN')} ký tự`);
+    text = String(text || '').replace(/^\uFEFF/, '');
+    if (text.includes('\r')) text = text.replace(/\r\n?/g, '\n');
+    if (onStage) report(100, `đã đọc ${text.length.toLocaleString('vi-VN')} ký tự`);
     return text;
   }
 
   function txtHeadingInfo(line) {
+    // Loại nhanh dòng thân bài. Chỉ hai mẫu tiêu đề gốc mới quyết định tách.
+    if (!/^\s*(?:ch|第|===)/i.test(line)) return null;
     let text = String(line || '').replace(/^\uFEFF/, '').trim();
     if (!text) return null;
     if (/^={3,}/.test(text) && /={3,}$/.test(text)) {
@@ -1594,34 +1905,70 @@ ${friendlyError(error)}`);
     return headingInfo(text);
   }
 
+  // Văn bản đã trim, chỉ dùng LF. Các trường hợp có khoảng trắng ở
+  // biên dòng hoặc nhiều dòng trống vẫn dùng quy tắc tách đoạn đầy đủ.
+  const complexBreaks = /[^\S\n]\n|\n[^\S\n]|\n{3}/;
+
+  function plainTextBlocks(text) {
+    const separator = /\n\s*\n+/;
+    return text.split(separator.test(text) ? separator : '\n')
+      .map(block => block.trim()).filter(Boolean);
+  }
+
   function plainTextToHtml(text) {
-    const normalized = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
-    if (!normalized) return BLANK_P;
-
-    const hasBlankLine = /\n\s*\n+/.test(normalized);
-    let blocks = [];
-
-    if (hasBlankLine) {
-      blocks = normalized
-        .split(/\n\s*\n+/)
-        .map(block => block.trim())
-        .filter(Boolean);
-    } else {
-      const nonEmptyLines = normalized
-        .split('\n')
-        .map(line => line.trim())
-        .filter(Boolean);
-      blocks = nonEmptyLines.length > 1 ? nonEmptyLines : [normalized];
+    let s = String(text || '').trim();
+    if (!s) return BLANK_P;
+    if (s.includes('\r')) s = s.replace(/\r\n?/g, '\n');
+    if (!complexBreaks.test(s)) {
+      const html = escHtml(s);
+      // Không có dòng trống: mỗi dòng là một đoạn. Có dòng trống:
+      // xuống dòng đơn trong đoạn được đổi thành <br>.
+      const inner = s.includes('\n\n')
+        ? html.replace(/\n\n/g, '</p><p>').replace(/\n/g, '<br>')
+        : html.replace(/\n/g, '</p><p>');
+      return `<p>${inner}</p>`;
     }
-
-    return blocks
+    return plainTextBlocks(s)
       .map(block => `<p>${escHtml(block).replace(/\n/g, '<br>')}</p>`)
       .join('') || BLANK_P;
   }
 
+  function normalizePlainText(text) {
+    if (!/\u00a0|[ \t]\n|\n[ \t]|\n{3}/.test(text)) return text.trim();
+    return text
+      .replace(/\u00a0/g, ' ')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n[ \t]+/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  // Chỉ giải mã văn bản thuần hoặc đúng cấu trúc <p>…</p> do script tạo.
+  // Với thẻ, thuộc tính hoặc mã ký tự khác, giao lại toàn bộ cho DOMParser.
+  const htmlEscapes = Object.freeze({
+    '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&nbsp;': ' ',
+  });
+
+  function simpleChapterText(html) {
+    if (typeof html !== 'string' || /[\r\0]/.test(html)) return null;
+    let text = html;
+    if (html.includes('<')) {
+      if (!html.startsWith('<p>') || !html.endsWith('</p>')) return null;
+      text = html.slice(3, -4).replace(/<\/p><p>/g, '\n\n').replace(/<br>/g, '\n');
+      if (text.includes('<')) return null;
+    }
+    if (text.includes('&')) {
+      if (/&(?!(?:amp|lt|gt|quot|#39|nbsp);)/.test(text)) return null;
+      text = text.replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, code => htmlEscapes[code]);
+    }
+    return normalizePlainText(text);
+  }
+
+  const blockTags = new Set(['P','DIV','H1','H2','H3','H4','H5','H6','LI','BLOCKQUOTE','PRE','TR']);
   function htmlToPlainText(html) {
+    const simple = simpleChapterText(html);
+    if (simple !== null) return simple;
     const doc = parseHtml(`<body>${html || ''}</body>`);
-    const blockTags = new Set(['P','DIV','H1','H2','H3','H4','H5','H6','LI','BLOCKQUOTE','PRE','TR']);
     const parts = [];
     function walk(node) {
       if (node.nodeType === Node.TEXT_NODE) {
@@ -1637,48 +1984,104 @@ ${friendlyError(error)}`);
       if (blockTags.has(node.tagName)) parts.push('\n\n');
     }
     walk(doc.body);
-    return parts.join('')
-      .replace(/\u00a0/g, ' ')
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n[ \t]+/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    return normalizePlainText(parts.join(''));
   }
 
-  function makeVirtualChapterFile(sourceFile, chapter) {
-    const bodyText = htmlToPlainText(chapter.content || '');
-    const txt = `${chapter.title}\n\n${bodyText}\n`;
-    const virtualFile = new File([txt], `${chapter.number}.txt`, {
+  const txtEncoder = new TextEncoder();
+
+  function makeVirtualChapterFile(sourceFile, chapter, rawText) {
+    // rawText được cắt từ file đã chuẩn hóa LF và trim. Giữ nguyên
+    // kết quả TXT → HTML → TXT, kể cả với khoảng trắng đặc biệt.
+    let bodyText;
+    if (rawText.includes('\0')) {
+      bodyText = htmlToPlainText(plainTextToHtml(rawText));
+    } else if (rawText.includes('\u00a0') || complexBreaks.test(rawText)) {
+      bodyText = normalizePlainText(plainTextBlocks(rawText).join('\n\n'));
+    } else {
+      bodyText = rawText.includes('\n\n') ? rawText : rawText.replace(/\n/g, '\n\n');
+    }
+    // File của bản gốc thay nửa cặp surrogate bị cắt ở ký tự 200 bằng U+FFFD.
+    const title = chapter.title.replace(/[\uD800-\uDBFF]$/, '\uFFFD');
+    const txt = `${title}\n\n${bodyText}\n`;
+    // Giữ nguyên khóa lọc trùng, kể cả kích thước tính theo byte UTF-8.
+    return {
+      name: `${chapter.number}.txt`,
       type: 'text/plain;charset=utf-8',
+      size: txtEncoder.encode(txt).byteLength,
       lastModified: sourceFile.lastModified || Date.now(),
-    });
-    Object.defineProperties(virtualFile, {
-      __tytbChapterNumber: { value: chapter.number, enumerable: false },
-      __tytbSourceName: { value: sourceFile.name, enumerable: false },
-      __tytbVirtualChapter: { value: true, enumerable: false },
-    });
-    return virtualFile;
+      __tytbChapterNumber: chapter.number,
+      __tytbSourceName: sourceFile.name,
+      __tytbVirtualChapter: true,
+      text: async () => txt,
+    };
   }
 
   async function expandTxtForUpload(file, onStage = null) {
-    const parsed = await parseTxtBundle(file, onStage);
+    const parsed = await parseTxtBundle(file, onStage, true);
     if (!parsed.headingCount) return [file];
-    const empty = parsed.chapters.filter(ch => ch.visibleChars < 1);
-    if (empty.length) throw new Error(`${file.name}: có ${empty.length} chương rỗng.`);
-    return parsed.chapters.map(ch => makeVirtualChapterFile(file, ch));
+    if (parsed.emptyCount) throw new Error(`${file.name}: có ${parsed.emptyCount} chương rỗng.`);
+    return parsed.chapters;
+  }
+
+  // Chỉ đọc song song file cục bộ. Nhóm được giới hạn theo dung lượng,
+  // trả kết quả và báo lỗi theo thứ tự chọn, kể cả khi file sau đọc xong trước.
+  async function* parseLocalFiles(files, forUpload) {
+    const limit = clamp(state.cfg.readWorkers | 0, 1, 4);
+    const maxBytes = 2 * 1024 * 1024;
+    const scale = forUpload ? 100 : 25;
+    const label = forUpload ? 'Đọc và tách TXT' : 'Đọc TXT';
+    for (let start = 0; start < files.length;) {
+      if (state.cancelled) throw new Error('Đã hủy.');
+      let end = start + 1, bytes = files[start].size;
+      while (end < files.length && end - start < limit && bytes + files[end].size <= maxBytes) {
+        bytes += files[end++].size;
+      }
+      const group = files.slice(start, end);
+      const onStage = group.length === 1 ? (pct, stage) => {
+        setProgress((start + pct / 100) * scale, files.length * 100);
+        setStatus(`${label} ${start + 1}/${files.length}: ${files[start].name} — ${stage}`);
+      } : null;
+      setStatus(`${label}: ${start + 1}${end > start + 1 ? '–' + end : ''}/${files.length}`);
+      const results = await mapLimit(group, limit, file => forUpload
+        ? expandTxtForUpload(file, onStage)
+        : parseTxtBundle(file, onStage));
+      for (let i = 0; i < results.length; i++) {
+        if (state.cancelled) throw new Error('Đã hủy.');
+        if (results[i]?.error) throw results[i].error;
+        yield { file: group[i], data: results[i] };
+      }
+      start = end;
+      setProgress(start * scale, files.length * 100);
+    }
   }
 
   async function prepareSingleTxt(file, assignedNumber) {
-    const text = await readTxt(file, (pct, stage) => setStatus(`Đọc ${file.name}: ${stage} (${pct}%)`));
+    const text = await readTxt(file, file.__tytbVirtualChapter ? null :
+      (pct, stage) => setStatus(`Đọc ${file.name}: ${stage} (${pct}%)`));
+    if (file.__tytbVirtualChapter) {
+      const end = text.indexOf('\n');
+      const info = end < 0 ? null : txtHeadingInfo(text.slice(0, end));
+      const body = text.slice(end + 1).trim();
+      // Khi có dòng giống tiêu đề bên trong, kiểm tra lại theo từng dòng
+      // như file thường, kể cả tiêu đề xuất hiện sau khi chuẩn hóa.
+      if (info && !/(?:^|\n)[^\S\n]*(?:ch(?:ương|ap)|第|===)/i.test(body)) {
+        return prepareTxtPayload(file, assignedNumber, info, body);
+      }
+    }
     const lines = text.split('\n');
-    const headingIndexes = [];
-    for (let i = 0; i < lines.length; i++) if (txtHeadingInfo(lines[i])) headingIndexes.push(i);
-    if (headingIndexes.length > 1) throw new Error(`${file.name}: chưa được tách thành từng chương trong hàng chờ.`);
-    const first = lines.findIndex(line => line.trim());
-    const info = first >= 0 ? txtHeadingInfo(lines[first]) : null;
-    const titleTailText = info?.tail || deriveFileTail(file.name);
+    let first = -1, info = null, count = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (first < 0 && lines[i].trim()) first = i;
+      const heading = txtHeadingInfo(lines[i]);
+      if (i === first) info = heading;
+      if (heading && ++count > 1) throw new Error(`${file.name}: chưa được tách thành từng chương trong hàng chờ.`);
+    }
     if (info && first >= 0) lines.splice(first, 1);
-    const contentText = lines.join('\n').trim();
+    return prepareTxtPayload(file, assignedNumber, info, lines.join('\n').trim());
+  }
+
+  function prepareTxtPayload(file, assignedNumber, info, contentText) {
+    const titleTailText = info?.tail || deriveFileTail(file.name);
     const title = `Chương ${assignedNumber}${titleTailText ? `: ${titleTailText}` : ''}`.slice(0, 200);
     const content = plainTextToHtml(contentText);
     return {
@@ -1687,7 +2090,7 @@ ${friendlyError(error)}`);
       title,
       content,
       multiHtml: `<p>${escHtml(title)}</p>${content}`,
-      visibleChars: normSpace(contentText).length,
+      visibleChars: visibleTxtLength(contentText),
     };
   }
 
@@ -1700,19 +2103,14 @@ ${friendlyError(error)}`);
     if (gaps.length) throw new Error(`Dãy số chương không liên tục: ${gaps.slice(0,20).join(', ')}`);
   }
 
-  async function uploadFiles(allMode) {
-    requireStory();
-    if (!state.files.length) throw new Error('Hàng chờ rỗng.');
-    if (state.files.some(file => !isTxtFile(file))) throw new Error('Hàng chờ chỉ được chứa file TXT.');
-    const newMulti = parseHtml((await requestText(`/mystory/${state.storyId}/chapters/new_multi`)).text);
-    const schema = parseNewMultiSchema(newMulti);
-    if (schema.storyId && schema.storyId !== state.storyId) throw new Error('Story ID của trang new_multi không khớp.');
-    let start = clamp(Number(document.querySelector('#tytb-upload-start').value), 1, MAX_CHAPTER_NUMBER);
-    const parseName = document.querySelector('#tytb-parse-number').checked;
-    const single = document.querySelector('#tytb-single-upload').checked;
-    const published = document.querySelector('#tytb-published').value;
-    Object.assign(state.cfg, { parseNumberFromFilename: parseName, singleUpload: single, published }); saveConfig();
-    const filesToProcess = allMode ? state.files.slice() : state.files.slice(0, schema.maxBatch);
+  async function fetchUploadSchema(storyId) {
+    const { text } = await requestText(`/mystory/${storyId}/chapters/new_multi`);
+    const schema = parseNewMultiSchema(parseHtml(text));
+    if (schema.storyId && schema.storyId !== storyId) throw new Error('Story ID của trang new_multi không khớp.');
+    return schema;
+  }
+
+  async function prepareUploadFiles(filesToProcess, parseName, start) {
     const assigned = filesToProcess.map((f, i) => {
       const embedded = Number(f.__tytbChapterNumber);
       if (Number.isInteger(embedded)) return embedded;
@@ -1720,94 +2118,185 @@ ${friendlyError(error)}`);
     });
     if (assigned.some(n => n == null)) throw new Error('Không lấy được số chương từ một hoặc nhiều tên file.');
     validateUploadNumbers(assigned);
-    const preparedResults = await mapLimit(filesToProcess, Math.min(state.cfg.readWorkers, 4), async (file, i) => prepareSingleTxt(file, assigned[i]), (d,t) => { setProgress(d,t); setStatus(`Đọc file: ${d}/${t}`); });
+    let nextYield = performance.now() + SLICE_MS;
+    const preparedResults = await mapLimit(filesToProcess, Math.min(state.cfg.readWorkers, 4), async (file, i) => {
+      if (performance.now() >= nextYield) {
+        await yieldBrowser();
+        nextYield = performance.now() + SLICE_MS;
+        if (state.cancelled) throw new Error('Đã hủy.');
+      }
+      return prepareSingleTxt(file, assigned[i]);
+    }, (d,t) => {
+      if (d === t || d % 10 === 0 || t < 100) {
+        setProgress(d,t);
+        setStatus(`Đọc file: ${d}/${t}`);
+      }
+    });
     const prepared = preparedResults.map(r => {
       if (r?.error) throw r.error;
       return r;
     }).sort((a,b) => a.number-b.number);
     const short = prepared.filter(x => x.visibleChars < 1);
     if (short.length) throw new Error(`${short.length} chương không có nội dung.`);
+    return prepared;
+  }
+
+  function encodeUploadBatch(prepared, offset, limit, single, published, storyId) {
+    const batch = prepared.slice(offset, offset + limit);
+    const first = batch[0], last = batch[batch.length - 1];
+    if (!single) validateUploadNumbers(batch.map(x => x.number));
+    const form = single ? {
+      title: first.title, number: first.number, content: first.content, published,
+    } : {
+      story_id: storyId, number_from: first.number, number_to: last.number,
+      chapter_content: batch.map(x => x.multiHtml).join(BLANK_P), published,
+    };
+    return { batch, body: formParams(form).toString() };
+  }
+
+  function settleUploadQueue(prepared, successFiles) {
+    if (!successFiles.size) return;
+    const unsent = prepared.filter(item => !successFiles.has(item.file));
+    // Giữ nguyên số đã gán cho các chương chưa đăng được.
+    unsent.forEach(item => {
+      if (item.file.__tytbChapterNumber == null) item.file.__tytbChapterNumber = item.number;
+    });
+    state.files = state.files.filter(f => !successFiles.has(f));
+    renderQueue();
+    const next = unsent.length ? unsent[0].number : prepared[prepared.length - 1].number + 1;
+    document.querySelector('#tytb-upload-start').value = String(Math.min(next, MAX_CHAPTER_NUMBER));
+  }
+
+  async function uploadFiles(allMode) {
+    const storyId = requireStory();
+    const files = state.files.slice();
+    if (!files.length) throw new Error('Hàng chờ rỗng.');
+    if (files.some(file => !isTxtFile(file))) throw new Error('Hàng chờ chỉ được chứa file TXT.');
+    const start = clamp(Number(document.querySelector('#tytb-upload-start').value), 1, MAX_CHAPTER_NUMBER);
+    const parseName = document.querySelector('#tytb-parse-number').checked;
+    const single = document.querySelector('#tytb-single-upload').checked;
+    const published = document.querySelector('#tytb-published').value;
+
+    // Khi đăng tất cả, danh sách cần đọc không phụ thuộc hạn mức mỗi nhóm.
+    // Chờ đủ cả hai kết quả. Không gửi dữ liệu trước khi người dùng xác nhận.
+    const schemaTask = fetchUploadSchema(storyId);
+    const [schemaResult, localResult] = await Promise.allSettled([
+      schemaTask, allMode ? prepareUploadFiles(files, parseName, start) : null,
+    ]);
+    if (state.cancelled) throw new Error('Đã hủy.');
+    if (schemaResult.status === 'rejected') throw schemaResult.reason;
+    const schema = schemaResult.value;
+    Object.assign(state.cfg, { parseNumberFromFilename: parseName, singleUpload: single, published }); saveConfig();
+    if (localResult.status === 'rejected') throw localResult.reason;
+    const prepared = allMode ? localResult.value :
+      await prepareUploadFiles(files.slice(0, schema.maxBatch), parseName, start);
     const preview = prepared.slice(0,100).map(x => `${x.number} — ${x.title} — ${x.file.name}`).join('\n');
     if (!await confirmModal('Đăng chương', `${prepared.length} chương sẽ đăng ở chế độ ${single ? 'TỪNG CHƯƠNG' : 'theo nhóm tối đa 10 chương'}; hiển thị: ${published === '1' ? 'Công khai' : 'Chỉ mình tôi'}.\n\n${preview}`, 'ĐĂNG')) return;
 
     const successFiles = new Set();
-    if (single) {
-      const results = await mapLimit(prepared, 1, async item => {
-        await postForm(`/mystory/${state.storyId}/chapters/add`, { title: item.title, number: item.number, content: item.content, published }, `/mystory/${state.storyId}/chapters/new`);
-        successFiles.add(item.file);
-        return { ok: true, item };
-      }, (d,t,r) => { setProgress(d,t); setStatus(`Đăng từng chương: ${d}/${t}`); if (r?.error) debugLog('Đăng chương không thành công', r.error, 'error'); });
-      const failed = results.filter(r => r?.error).length;
-      state.files = state.files.filter(f => !successFiles.has(f)); renderQueue();
-      if (failed) throw new Error(`Đăng thành công ${successFiles.size} chương, lỗi ${failed} chương.`);
-    } else {
-      let done = 0;
-      for (let offset=0; offset<prepared.length; offset += schema.maxBatch) {
-        const batch = prepared.slice(offset, offset + schema.maxBatch);
-        const nums = batch.map(x => x.number);
-        validateUploadNumbers(nums);
-        const content = batch.map(x => x.multiHtml).join(BLANK_P);
-        await postForm(`/mystory/${state.storyId}/chapters/add_multi`, {
-          story_id: state.storyId,
-          number_from: Math.min(...nums),
-          number_to: Math.max(...nums),
-          chapter_content: content,
-          published,
-        }, `/mystory/${state.storyId}/chapters/new_multi`);
-        batch.forEach(x => successFiles.add(x.file));
-        done += batch.length; setProgress(done, prepared.length); setStatus(`Đăng theo nhóm: ${done}/${prepared.length}`);
+    const root = `/mystory/${storyId}/chapters`;
+    const limit = single ? 1 : schema.maxBatch;
+    const endpoint = single ? '/add' : '/add_multi';
+    const referer = single ? '/new' : '/new_multi';
+    const encode = offset => encodeUploadBatch(prepared, offset, limit, single, published, storyId);
+    let current = encode(0);
+    try {
+    for (let offset = 0; offset < prepared.length; offset += limit) {
+      if (state.cancelled) throw new Error('Đã hủy.');
+      if (state.storyId !== storyId) throw new Error('Truyện đã thay đổi. Hãy kiểm tra lại hàng chờ.');
+      // Chỉ chuẩn bị trước một nhóm trên máy. Mỗi lần có đúng một POST
+      // đăng mới đang chạy. Nhóm sau phải đợi nhóm trước trả kết quả.
+      const nextOffset = offset + current.batch.length;
+      let next = null;
+      try {
+        await postForm(root + endpoint, current.body, root + referer, () => {
+          if (nextOffset < prepared.length) next = encode(nextOffset);
+        });
+        current.batch.forEach(item => successFiles.add(item.file));
+      } catch (error) {
+        if (!single) {
+          if (successFiles.size) {
+            log(`TYT đã xác nhận ${successFiles.size} chương đầu. Hãy đối chiếu trước khi đăng lại để tránh trùng.`, 'warn');
+          }
+          throw error;
+        }
+        debugLog('Đăng chương không thành công', error, 'error');
       }
-      state.files = state.files.filter(f => !successFiles.has(f)); renderQueue();
+      if (state.cancelled) throw new Error('Đã hủy.');
+      setProgress(nextOffset, prepared.length);
+      setStatus(`${single ? 'Đăng từng chương' : 'Đăng theo nhóm'}: ${nextOffset}/${prepared.length}`);
+      if (nextOffset < prepared.length) current = next || encode(nextOffset);
     }
-    const nextStart = Math.max(...assigned) + 1;
-    document.querySelector('#tytb-upload-start').value = String(Math.min(nextStart, MAX_CHAPTER_NUMBER));
+    } finally {
+      settleUploadQueue(prepared, successFiles);
+    }
+    const failed = prepared.length - successFiles.size;
+    if (failed) throw new Error(`Đăng thành công ${successFiles.size} chương, lỗi ${failed} chương.`);
   }
 
-  async function parseTxtBundle(file, onStage = null) {
-    const text = await readTxt(file, onStage);
-    const lines = text.split('\n');
+  async function parseTxtBundle(file, onStage = null, forUpload = false) {
+    const text = await readTxt(file, onStage && ((pct, stage) => onStage(pct * 0.3, stage)));
     const chapters = [];
-    let current = null;
     const ignoredLines = [];
-    let headingCount = 0;
-    const flush = () => {
+    let current = null, bodyStart = 0, emptyCount = 0;
+    let nextYield = performance.now() + SLICE_MS;
+
+    const flush = end => {
       if (!current) return;
-      const bodyText = current.lines.join('\n').trim();
-      current.content = plainTextToHtml(bodyText);
-      current.visibleChars = normSpace(bodyText).length;
-      delete current.lines;
-      chapters.push(current);
-      current = null;
+      const body = text.slice(bodyStart, end).trim();
+      if (forUpload) {
+        if (!body) emptyCount++;
+        chapters.push(makeVirtualChapterFile(file, current, body));
+      } else {
+        current.content = plainTextToHtml(body);
+        current.visibleChars = visibleTxtLength(body);
+        chapters.push(current);
+      }
     };
-    for (const line of lines) {
+
+    // Quét theo vị trí dòng để tránh tạo một mảng chứa mọi dòng của cả truyện.
+    let pos = 0, lineNo = 0;
+    while (pos < text.length) {
+      const nl = text.indexOf('\n', pos);
+      const end = nl < 0 ? text.length : nl;
+      const line = text.slice(pos, end);
       const h = txtHeadingInfo(line);
       if (h) {
-        headingCount++;
-        flush();
+        flush(pos);
         current = {
           number: h.number,
           title: `Chương ${h.number}${h.tail ? `: ${h.tail}` : ''}`.slice(0, 200),
-          lines: [],
         };
-      } else if (current) {
-        current.lines.push(line);
-      } else if (line.trim()) {
+        bodyStart = end + 1;
+      } else if (!current && !forUpload && line.trim()) {
         ignoredLines.push(line);
       }
+      pos = end + 1;
+      if ((h || ++lineNo % 128 === 0) && performance.now() >= nextYield) {
+        if (onStage) onStage(30 + Math.floor(69 * Math.min(pos / text.length, 1)), `đang tách ${chapters.length} chương`);
+        await yieldBrowser();
+        if (state.cancelled) throw new Error('Đã hủy.');
+        nextYield = performance.now() + SLICE_MS;
+      }
     }
-    flush();
-    if (!chapters.length) {
+    flush(text.length);
+    const headingCount = chapters.length;
+    if (!headingCount) {
       const num = filenameNumber(file.name);
       if (num == null) throw new Error(`${file.name}: không thấy tiêu đề “Chương X” và tên file không có số.`);
-      const tail = deriveFileTail(file.name);
-      chapters.push({
-        number: num,
-        title: `Chương ${num}${tail ? `: ${tail}` : ''}`.slice(0, 200),
-        content: plainTextToHtml(text),
-        visibleChars: normSpace(text).length,
-      });
+      // Trường hợp đăng TXT lẻ vẫn dùng chính file gốc như trước.
+      if (!forUpload) {
+        const tail = deriveFileTail(file.name);
+        chapters.push({
+          number: num,
+          title: `Chương ${num}${tail ? `: ${tail}` : ''}`.slice(0, 200),
+          content: plainTextToHtml(text),
+          visibleChars: visibleTxtLength(text),
+        });
+      }
     }
-    return { chapters, ignored: ignoredLines.length, ignoredLines, headingCount };
+    if (onStage) onStage(100, `đã đọc ${headingCount || 1} chương`);
+    return { chapters, ignored: ignoredLines.length, ignoredLines, headingCount, emptyCount };
   }
 
   function setTxtRetryJob(plan, sourceLabel, error) {
@@ -1909,9 +2398,11 @@ ${friendlyError(error)}`);
     // một chương lỗi không chặn các chương còn lại và payload lỗi được giữ để Retry riêng.
     setProgress(25, 100);
     let okCount = 0;
-    const results = await mapLimit(plans, state.cfg.writeWorkers, async p => {
+    const workers = clamp(state.cfg.writeWorkers | 0, 1, 4);
+    const reader = txtEditReader(plans, workers);
+    const results = await mapLimit(plans, workers, async p => {
       try {
-        await updateChapter(p.ch, { title: p.title, content: p.content });
+        await updateChapter(p.ch, { title: p.title, content: p.content }, reader);
         p.ch.title = p.title;
         p.ch.note = `Đã cập nhật ${sourceLabel}`;
         clearTxtRetryJob(p.ch.chapterId);
@@ -1937,7 +2428,7 @@ ${friendlyError(error)}`);
           error: result.error,
         }, 'error');
       }
-    });
+    }).finally(() => reader.finish());
 
     renderChapters();
     const failures = results
@@ -1962,21 +2453,14 @@ ${friendlyError(error)}`);
     let ignoredLines = 0;
     let filesWithIgnoredLines = 0;
     const ignoredPreviews = [];
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const bundle = await parseTxtBundle(file, (pct, stage) => {
-        const overall = Math.round(((i + pct / 100) / files.length) * 25);
-        setProgress(overall, 100);
-        setStatus(`Đọc TXT ${i + 1}/${files.length}: ${stage}`);
-      });
-      parsed.push(...bundle.chapters);
+    for await (const { file, data: bundle } of parseLocalFiles(files, false)) {
+      for (const chapter of bundle.chapters) parsed.push(chapter);
       if (bundle.ignored) {
         ignoredLines += bundle.ignored;
         filesWithIgnoredLines++;
         ignoredPreviews.push(`${file.name}:\n${bundle.ignoredLines.slice(0, 12).join('\n')}${bundle.ignoredLines.length > 12 ? '\n...' : ''}`);
         debugLog(`${file.name}: phát hiện ${bundle.ignored} dòng ngoài phần chương.`);
       }
-      await yieldBrowser();
     }
     if (ignoredLines) {
       const proceed = await confirmModal(
@@ -2110,10 +2594,7 @@ ${friendlyError(error)}`);
       state.earnings.set(story.id, item);
       return item;
     }, (d,t,r) => { setProgress(d,t); setStatus(`Doanh thu: ${d}/${t}`); if (r?.error) debugLog('Không đọc được doanh thu một truyện', r.error, 'error'); });
-    try {
-      const walletDoc = parseHtml((await requestText('/mypayments/')).text);
-      state.wallet = parseEarningCards(walletDoc);
-    } catch (e) { debugLog('Không đọc được số dư tài khoản', e, 'error'); }
+    await refreshWallet();
     renderEarnings();
     const failed = results.filter(r => r?.error).length;
     const unavailable = results.filter(r => r && !r.error && !r.ok).length;
@@ -2121,19 +2602,109 @@ ${friendlyError(error)}`);
     if (failed) throw new Error(`Đã tải doanh thu nhưng có ${failed} truyện gặp lỗi. Xem cột Ghi chú và nhật ký.`);
   }
 
+  // [khóa tiền, tiêu đề, khóa dòng phụ, nhãn dòng phụ, dòng phụ là số lượng]
   const earningCols = [
-    ['dang_co','Đang có'],['dang_rut','Đang rút'],['da_thanh_toan','Đã TT'],['da_chuyen','Đã chuyển'],['tong','Tổng'],
-    ['boi_quang_cao','Quảng cáo'],['so_luot_qc','Lượt QC'],['boi_de_cu','Đề cử'],['so_luot_de_cu','Lượt ĐC'],['boi_qua_tang','Quà'],
+    ['dang_co','Đang có','dang_rut','Đang rút'],['da_chuyen','Đã chuyển','da_thanh_toan','Đã TT'],['tong','Tổng'],
+    ['boi_quang_cao','Quảng cáo','so_luot_qc','lượt',true],['boi_de_cu','Đề cử','so_luot_de_cu','lượt',true],['boi_qua_tang','Quà tặng','so_qua','quà',true],
   ];
+
+  // Rating = doanh thu quảng cáo / số lượt quảng cáo (đ/lượt).
+  const adRatingFormat = new Intl.NumberFormat('vi-VN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+
+  function renderAdRating(stats) {
+    const revenue = stats?.boi_quang_cao?.int;
+    const views = stats?.so_luot_qc?.int;
+    if (!Number.isFinite(revenue) || revenue < 0 || !Number.isFinite(views) || views <= 0) {
+      return '<span class="tytb-ad-rating tytb-ad-rating-na" title="Chưa đủ dữ liệu để tính rating quảng cáo">—</span>';
+    }
+    const rating = revenue / views;
+    // Dùng giá trị chưa làm tròn để phân màu; 6 và 9 thuộc nhóm thấp hơn.
+    const tier = rating <= 6 ? 'low' : rating <= 9 ? 'mid' : 'high';
+    const label = adRatingFormat.format(rating);
+    const tooltip = `Rating quảng cáo: ${fmtMoney(revenue)} / ${adRatingFormat.format(views)} lượt = ${rating.toLocaleString('vi-VN', { maximumFractionDigits: 8 })} đ/lượt`;
+    return `<span class="tytb-ad-rating tytb-ad-rating-${tier}" title="${escHtml(tooltip)}" aria-label="${escHtml(tooltip)}">${escHtml(label)}</span>`;
+  }
+
+  const dateTimeFormat = new Intl.DateTimeFormat('vi-VN', {
+    day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+
+  function readHistory() {
+    try {
+      const list = GM_getValue(HISTORY_KEY, []);
+      return Array.isArray(list) ? list : [];
+    } catch (_) { return []; }
+  }
+
+  function addHistory(entry) {
+    try { GM_setValue(HISTORY_KEY, [entry, ...readHistory()].slice(0, 200)); }
+    catch (error) { debugLog('Không lưu được lịch sử chuyển tiền', error, 'error'); }
+  }
+
+  function earningCell(stats, key, subKey, label, isCount) {
+    const value = stats?.[key];
+    const extra = subKey ? stats?.[subKey] : null;
+    const main = value ? `<span class="${value.int ? '' : 'tytb-zero'}">${escHtml(value.text)}</span>` : '<span class="tytb-zero">—</span>';
+    const sub = extra?.int ? `<small>${isCount ? `${escHtml(extra.text)} ${label}` : `${label} ${escHtml(extra.text)}`}</small>` : '';
+    return `<td>${main}${sub}</td>`;
+  }
 
   function renderEarnings() {
     const body = document.querySelector('#tytb-earning-body');
     if (!body) return;
+    const history = readHistory();
+    const lastByStory = new Map();
+    history.forEach(h => { if (!lastByStory.has(h.storyId)) lastByStory.set(h.storyId, h); });
     const rows = [...state.earnings.values()].sort((a,b)=>a.title.localeCompare(b.title,'vi'));
-    body.innerHTML = rows.map(item => `<tr data-sid="${item.storyId}"><td>${escHtml(item.title)}</td>${earningCols.map(([k])=>`<td>${escHtml(item.stats?.[k]?.text || '')}</td>`).join('')}<td>${item.canWithdraw?'Có':''}</td><td>${escHtml(item.note || '')}</td></tr>`).join('');
-    const sum = rows.reduce((a,x)=>a+(x.stats?.dang_co?.int||0),0);
+    body.innerHTML = rows.map(item => {
+      const last = lastByStory.get(item.storyId);
+      const ready = item.canWithdraw && item.stats?.dang_co?.int > 0;
+      const lastHtml = last ? `<small>${last.confirmed ? 'Đã chuyển' : 'Chưa xác nhận'} ${escHtml(dateTimeFormat.format(last.at))}</small>` : '';
+      return `<tr data-sid="${item.storyId}">
+        <td><div class="tytb-earning-story"><span class="tytb-earning-title">${escHtml(item.title)}</span>${renderAdRating(item.stats)}</div>${item.note ? `<small>${escHtml(item.note)}</small>` : ''}</td>
+        ${earningCols.map(([key, , subKey, label, isCount]) => earningCell(item.stats, key, subKey, label, isCount)).join('')}
+        <td>${ready ? '<span class="tytb-ready">Chờ chuyển</span>' : ''}${lastHtml}</td></tr>`;
+    }).join('') || `<tr><td colspan="${earningCols.length + 2}" class="tytb-empty">Bấm “Tất cả truyện” để tải doanh thu.</td></tr>`;
+
+    const total = key => rows.reduce((a,x)=>a+(x.stats?.[key]?.int||0),0);
+    const foot = document.querySelector('#tytb-earning-foot');
+    foot.innerHTML = rows.length ? `<tr><td>Tổng ${rows.length} truyện</td>${earningCols.map(([key])=>`<td>${fmtMoney(total(key))}</td>`).join('')}<td></td></tr>` : '';
+
     const wallet = state.wallet?.dang_co?.int;
-    document.querySelector('#tytb-earning-summary').textContent = `Tổng “Đang có” của các truyện đã tải: ${fmtMoney(sum)}${wallet != null ? ` | Tài khoản: ${fmtMoney(wallet)}` : ''}`;
+    const ready = rows.filter(x => x.canWithdraw && x.stats?.dang_co?.int > 0);
+    const card = (label, value, sub) => `<div><span>${label}</span><b>${value}</b><small>${sub}</small></div>`;
+    document.querySelector('#tytb-earning-summary').innerHTML =
+      card('Số dư tài khoản', wallet != null ? fmtMoney(wallet) : '—', state.walletAt ? `Cập nhật ${dateTimeFormat.format(state.walletAt)}` : 'Chưa cập nhật')
+      + card('Đang có ở các truyện', rows.length ? fmtMoney(total('dang_co')) : '—', `${ready.length} truyện chờ chuyển`)
+      + card('Lần chuyển gần nhất', history[0] ? fmtMoney(history[0].amount) : '—', history[0] ? `${dateTimeFormat.format(history[0].at)}${history[0].confirmed ? '' : ' (chưa xác nhận)'}` : 'Chưa có');
+
+    document.querySelector('#tytb-history-count').textContent = history.length;
+    document.querySelector('#tytb-history-body').innerHTML = history.map(h =>
+      `<tr><td>${escHtml(dateTimeFormat.format(h.at))}</td><td>${escHtml(h.title)}</td><td>${fmtMoney(h.amount)}</td><td class="${h.confirmed ? 'tytb-ok' : 'tytb-ready'}">${h.confirmed ? 'Thành công' : 'Chưa xác nhận, hãy kiểm tra trên TYT'}</td></tr>`
+    ).join('') || '<tr><td colspan="4" class="tytb-empty">Chưa có lần chuyển nào qua script.</td></tr>';
+  }
+
+  async function refreshWallet() {
+    try {
+      const stats = parseEarningCards(parseHtml((await requestText('/mypayments/')).text));
+      if (!stats.dang_co) throw new Error('Không thấy số dư tài khoản.');
+      state.wallet = stats;
+      state.walletAt = Date.now();
+      return true;
+    } catch (error) {
+      state.wallet = null;
+      state.walletAt = 0;
+      debugLog('Không đọc được số dư tài khoản', error, 'warn');
+      return false;
+    }
+  }
+
+  async function fetchEarningPage(storyId) {
+    const doc = parseHtml((await requestText(`/mystory/${storyId}/earning`)).text);
+    return {
+      stats: parseEarningCards(doc),
+      canWithdraw: !!doc.querySelector(`#withdraw_to_owner[data-story-id="${storyId}"], #withdraw_to_owner[data-story-id]`),
+    };
   }
 
   async function withdrawAll() {
@@ -2143,18 +2714,42 @@ ${friendlyError(error)}`);
     const preview = rows.map(x=>`${x.title}: ${x.stats.dang_co.text}`).join('\n');
     if (!await confirmModal('Chuyển thưởng về tài khoản', `${rows.length} truyện, tổng dự kiến ${fmtMoney(total)}. Mỗi truyện sẽ kiểm tra lại số dư ngay trước khi chuyển.\n\n${preview}`, 'CHUYỂN THƯỞNG')) return;
     let done = 0;
-    for (const item of rows) {
-      if (state.cancelled) throw new Error('Đã hủy.');
-      const doc = parseHtml((await requestText(`/mystory/${item.storyId}/earning`)).text);
-      const stats = parseEarningCards(doc);
-      const button = doc.querySelector(`#withdraw_to_owner[data-story-id="${item.storyId}"], #withdraw_to_owner[data-story-id]`);
-      if (!button || (stats.dang_co?.int || 0) <= 0) { log(`${item.title}: không còn khoản thưởng có thể chuyển.`, 'warn'); done++; continue; }
-      await postForm(`/mystory/${item.storyId}/withdraw_to_owner`, {}, `/mystory/${item.storyId}/earning`);
-      item.stats.dang_co = { text: '0 đ', int: 0 };
-      done++; setProgress(done, rows.length); setStatus(`Chuyển thưởng: ${done}/${rows.length}`); debugLog(`Đã chuyển thưởng của ${item.title}`);
+    try {
+      for (const item of rows) {
+        if (state.cancelled) throw new Error('Đã hủy.');
+        const before = await fetchEarningPage(item.storyId);
+        Object.assign(item, before);
+        const amount = before.stats.dang_co?.int || 0;
+        if (!before.canWithdraw || amount <= 0) {
+          log(`${item.title}: không còn khoản thưởng có thể chuyển.`, 'warn');
+          done++;
+          continue;
+        }
+        const record = { storyId: item.storyId, title: item.title, amount };
+        try {
+          const res = await postForm(`/mystory/${item.storyId}/withdraw_to_owner`, {}, `/mystory/${item.storyId}/earning`);
+          addHistory({ ...record, at: Date.parse(res.date) || Date.now(), confirmed: true });
+        } catch (error) {
+          // Mất phản hồi hoặc bị hủy: TYT có thể đã chuyển, không được coi là chắc chắn thất bại.
+          if (state.cancelled || mayHaveCommittedPost(error)) addHistory({ ...record, at: Date.now(), confirmed: false });
+          throw error;
+        }
+        item.canWithdraw = false;
+        try { Object.assign(item, await fetchEarningPage(item.storyId)); }
+        catch (error) {
+          item.note = 'Đã chuyển, chưa đọc lại được số liệu';
+          debugLog('Không đọc lại được doanh thu sau khi chuyển', error, 'warn');
+        }
+        renderEarnings();
+        log(`${item.title}: đã chuyển ${fmtMoney(amount)}.`, 'success');
+        done++; setProgress(done, rows.length); setStatus(`Chuyển thưởng: ${done}/${rows.length}`);
+      }
+    } finally {
+      // Đọc số dư một lần sau cả đợt. Nếu đã hủy thì xóa số cũ để không hiển thị sai.
+      if (state.cancelled) { state.wallet = null; state.walletAt = 0; }
+      else if (!await refreshWallet()) log('Chưa đọc lại được số dư tài khoản.', 'warn');
+      renderEarnings();
     }
-    renderEarnings();
-    log(`Đã xử lý chuyển thưởng cho ${done}/${rows.length} truyện.`, 'success');
   }
 
   async function choiceModal(title, text, choices) {
@@ -2188,14 +2783,36 @@ ${friendlyError(error)}`);
     ]);
   }
 
-  function renderQueue() {
+  function syncQueuePager() {
+    const prev = document.querySelector('#tytb-queue-prev');
+    const next = document.querySelector('#tytb-queue-next');
+    if (prev) prev.disabled = state.busy || state.queuePage <= 1;
+    if (next) next.disabled = state.busy || state.queuePage * QUEUE_PAGE_SIZE >= state.files.length;
+  }
+
+  function renderQueue(page = state.queuePage) {
     const list = document.querySelector('#tytb-queue');
     const label = document.querySelector('#tytb-queue-count');
-    if (label) label.textContent = `${state.files.length} chương trong hàng chờ`;
-    if (list) list.innerHTML = state.files.map((f,i) => {
-      const source = f.__tytbSourceName && f.__tytbSourceName !== f.name ? ` <small>← ${escHtml(f.__tytbSourceName)}</small>` : '';
-      return `<div><span>${i+1}. ${escHtml(f.name)}${source}</span><button data-remove-file="${i}">×</button></div>`;
-    }).join('');
+    const pager = document.querySelector('#tytb-queue-pager');
+    const info = document.querySelector('#tytb-queue-page-info');
+    const total = state.files.length;
+    const pages = Math.max(1, Math.ceil(total / QUEUE_PAGE_SIZE));
+    const previousPage = state.queuePage;
+    state.queuePage = clamp(page, 1, pages);
+    const start = (state.queuePage - 1) * QUEUE_PAGE_SIZE;
+    const end = Math.min(total, start + QUEUE_PAGE_SIZE);
+    if (label) label.textContent = `${total} chương trong hàng chờ`;
+    if (pager) pager.hidden = pages <= 1;
+    if (info) info.textContent = total ? `${start + 1}–${end} / ${total} • Trang ${state.queuePage}/${pages}` : '';
+    if (list) {
+      list.innerHTML = state.files.slice(start, end).map((f, offset) => {
+        const i = start + offset;
+        const source = f.__tytbSourceName && f.__tytbSourceName !== f.name ? ` <small>← ${escHtml(f.__tytbSourceName)}</small>` : '';
+        return `<div><span>${i+1}. ${escHtml(f.name)}${source}</span><button type="button" data-remove-file="${i}" aria-label="Bỏ mục ${i+1}">×</button></div>`;
+      }).join('');
+      if (previousPage !== state.queuePage) list.scrollTop = 0;
+    }
+    syncQueuePager();
   }
 
   function readSettingsFromUI() {
@@ -2204,7 +2821,9 @@ ${friendlyError(error)}`);
     state.cfg.maxItems = intVal('#tytb-max-items', state.cfg.maxItems, 1, 20000);
     state.cfg.readWorkers = intVal('#tytb-read-workers', state.cfg.readWorkers, 1, 8);
     state.cfg.writeWorkers = intVal('#tytb-write-workers', state.cfg.writeWorkers, 1, 4);
-    state.cfg.writeDelay = intVal('#tytb-write-delay', state.cfg.writeDelay, 50, 2000);
+    state.cfg.writeDelay = intVal('#tytb-write-delay', state.cfg.writeDelay, defaults.writeDelay, 2000);
+    const delayInput = document.querySelector('#tytb-write-delay');
+    if (delayInput) delayInput.value = String(state.cfg.writeDelay);
     state.cfg.panelWidth = intVal('#tytb-panel-width', state.cfg.panelWidth, 720, 1400);
     state.cfg.selectedOnly = !!document.querySelector('#tytb-selected-only')?.checked;
     const panel = document.querySelector('#tytb-panel');
@@ -2223,6 +2842,30 @@ ${friendlyError(error)}`);
 .tytb-table-wrap{overflow:auto;max-height:49vh;border:1px solid #343a40;border-radius:6px;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}.tytb-table{border-collapse:collapse;width:100%;font-size:12px}.tytb-table th,.tytb-table td{border-bottom:1px solid #343a40;border-right:1px solid #2d3135;padding:5px 6px;vertical-align:top}.tytb-table th{position:sticky;top:0;background:#2b3035;z-index:1;white-space:nowrap}.tytb-table .title{min-width:300px;overflow-wrap:anywhere}.tytb-table .note{width:150px;overflow-wrap:anywhere}.tytb-table .num{font-variant-numeric:tabular-nums}.tytb-retry-row{display:flex;align-items:center;gap:6px;margin-top:5px;color:#adb5bd;font-size:10px}.tytb-retry-btn{padding:2px 7px!important;min-height:0!important;background:#806509!important;border-color:#a8840b!important;color:#fff!important;font-weight:700}.tytb-chapter-pager{display:flex;align-items:center;justify-content:center;gap:8px;margin:7px 0}.tytb-chapter-pager[hidden]{display:none}.tytb-chapter-page-info{min-width:180px;text-align:center;color:#adb5bd;font-size:12px;font-variant-numeric:tabular-nums}
 .tytb-queue{max-height:230px;overflow:auto;border:1px solid #343a40;border-radius:6px;padding:3px 6px;overscroll-behavior:contain}.tytb-queue:empty{display:none}.tytb-queue>div{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;border-bottom:1px solid #2d3135;padding:4px 1px}.tytb-queue>div:last-child{border-bottom:0}.tytb-queue>div>span{flex:1;min-width:0;overflow-wrap:anywhere;word-break:break-word}.tytb-queue button{padding:0 7px!important;flex:0 0 auto}.tytb-hint{color:#adb5bd;font-size:12px;overflow-wrap:anywhere}.tytb-muted{color:#8f989f}.tytb-inline-title{font-weight:600}.tytb-details{border:1px solid #343a40;border-radius:7px;margin-top:7px;background:#191c20}.tytb-details>summary{cursor:pointer;padding:7px 9px;color:#cbd0d5;font-weight:600;user-select:none}.tytb-details[open]>summary{border-bottom:1px solid #343a40}.tytb-details-body{padding:7px 9px}
 .tytb-foot{border-top:1px solid #495057;background:#212529;padding:7px 10px;flex:0 0 auto}.tytb-statusline{display:flex;gap:9px;align-items:center}.tytb-statusline #tytb-status{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tytb-progress{height:6px;background:#343a40;border-radius:99px;overflow:hidden;margin-top:6px}.tytb-progress>div{height:100%;width:0;background:#0d6efd}.tytb-log-details{margin-top:5px}.tytb-log-details>summary{cursor:pointer;color:#adb5bd;font-size:12px}.tytb-log-head{display:flex;justify-content:flex-end;gap:5px;margin:5px 0}.tytb-log-head button{padding:2px 7px!important;font-size:11px}.tytb-log{height:110px;overflow:auto;background:#111418;border:1px solid #343a40;border-radius:6px;padding:3px 7px;font-size:12px;overscroll-behavior:contain}.tytb-log-entry{display:grid;grid-template-columns:55px 62px minmax(0,1fr);gap:6px;padding:4px 0;border-bottom:1px solid #252a2f}.tytb-log-entry:last-child{border-bottom:0}.tytb-log-time{color:#8d969f;font-variant-numeric:tabular-nums}.tytb-log-badge{font-size:9px;line-height:17px;text-align:center;border-radius:999px;background:#343a40}.tytb-log-message{min-width:0;overflow-wrap:anywhere}.tytb-log-success .tytb-log-badge{background:#1f6f43;color:#d8f3e5}.tytb-log-warn .tytb-log-badge{background:#765c10;color:#fff1b8}.tytb-log-error .tytb-log-badge{background:#842029;color:#ffd7da}.tytb-log-info .tytb-log-badge{background:#244f7a;color:#dbeeff}.tytb-log-error .tytb-log-message{color:#ffb4bb}.tytb-log-warn .tytb-log-message{color:#ffe08a}.tytb-log-success .tytb-log-message{color:#a9e8c5}
+#tytb-earning-table .tytb-earning-story{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}
+#tytb-earning-table .tytb-earning-title{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+#tytb-earning-table .tytb-ad-rating{flex:0 0 auto;font-size:10px;line-height:1.35;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;margin-top:0;cursor:help}
+#tytb-earning-table .tytb-ad-rating-low{color:#ff747d}
+#tytb-earning-table .tytb-ad-rating-mid{color:#ffd65c}
+#tytb-earning-table .tytb-ad-rating-high{color:#6ee7a0}
+#tytb-earning-table .tytb-ad-rating-na{color:#adb5bd}
+#tytb-earning-table th,#tytb-earning-table td{border-right:0;padding:8px 10px;text-align:right;white-space:nowrap;vertical-align:middle;font-variant-numeric:tabular-nums}
+#tytb-earning-table th:first-child,#tytb-earning-table td:first-child{text-align:left;white-space:normal;min-width:200px}
+#tytb-earning-table th{font-weight:600;color:#adb5bd}#tytb-earning-table tbody tr:hover td{background:#252a30}
+#tytb-earning-table small{display:block;font-size:10.5px;color:#8f989f}#tytb-earning-table tfoot td{font-weight:700;border-top:2px solid #495057;border-bottom:0}
+@media(min-width:901px){
+.tytb-earning-wrap{max-height:none;overflow:visible}
+#tytb-earning-table{table-layout:fixed}
+#tytb-earning-table th,#tytb-earning-table td{padding:6px 7px}
+#tytb-earning-table th:first-child{width:28%}
+#tytb-earning-table th:last-child{width:13%}
+#tytb-earning-table td:first-child{min-width:0}
+#tytb-earning-table th{top:-9px}
+}
+#tytb-earning-table td:last-child{white-space:normal}
+.tytb-zero{color:#666e76}.tytb-ready{color:#ffd65c}.tytb-ok{color:#6ee7a0}.tytb-empty{color:#8f989f;text-align:center!important;padding:18px!important}
+.tytb-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin-bottom:8px;border:1px solid #343a40;border-radius:8px;background:#1e2125}
+.tytb-summary>div{display:flex;flex-direction:column;padding:9px 12px}.tytb-summary span,.tytb-summary small{font-size:11px;color:#8f989f}.tytb-summary b{font-size:18px;font-variant-numeric:tabular-nums}
 .tytb-author-note{margin-top:7px;padding-top:7px;border-top:1px solid #343a40;color:#adb5bd;font-size:11px;line-height:1.45;text-align:center;overflow-wrap:anywhere}.tytb-author-note a{color:#8ab4f8;font-weight:700;text-decoration:none}.tytb-author-note a:hover{text-decoration:underline}.tytb-author-name{position:relative;display:inline-block;isolation:isolate;animation:tytb-glitch-main 5.6s infinite}.tytb-author-name::before,.tytb-author-name::after{content:attr(data-text);position:absolute;inset:0;pointer-events:none;opacity:0}.tytb-author-name::before{color:#ff5f7a}.tytb-author-name::after{color:#66d9ff}@keyframes tytb-glitch-main{0%,90%,95%,100%{transform:none;text-shadow:none;opacity:1}91%{transform:translateX(-1px);text-shadow:1px 0 #ff5f7a,-1px 0 #66d9ff}92%{transform:translateX(1px);opacity:.65}93%{transform:translateX(-1px);text-shadow:-1px 0 #ff5f7a,1px 0 #66d9ff}94%{transform:none;opacity:1}}@keyframes tytb-glitch-before{0%,90%,95%,100%{opacity:0;transform:none}91%{opacity:.75;transform:translate(-1px,-1px);clip-path:inset(0 0 55% 0)}92%{opacity:.2;transform:translate(1px,0);clip-path:inset(45% 0 20% 0)}93%{opacity:.7;transform:translate(-1px,1px);clip-path:inset(70% 0 0 0)}94%{opacity:0}}@keyframes tytb-glitch-after{0%,90%,95%,100%{opacity:0;transform:none}91%{opacity:.45;transform:translate(1px,1px);clip-path:inset(60% 0 0 0)}92%{opacity:.7;transform:translate(-1px,0);clip-path:inset(20% 0 55% 0)}93%{opacity:.25;transform:translate(1px,-1px);clip-path:inset(40% 0 25% 0)}94%{opacity:0}}.tytb-author-name::before{animation:tytb-glitch-before 5.6s infinite}.tytb-author-name::after{animation:tytb-glitch-after 5.6s infinite}
 .tytb-modal{position:fixed;inset:0;z-index:2147483647;background:#000b;display:none;align-items:center;justify-content:center;padding:12px}.tytb-modal.show{display:flex}.tytb-modal-card{width:min(720px,94vw);max-height:86vh;max-height:86dvh;background:#1d2024;border:1px solid #6c757d;border-radius:10px;display:flex;flex-direction:column;overflow:hidden}.tytb-modal-title{font-weight:700;font-size:16px;padding:11px;border-bottom:1px solid #495057;flex:0 0 auto}.tytb-modal-text{white-space:pre-wrap;overflow:auto;padding:11px;min-height:90px;min-width:0;flex:1 1 auto;overflow-wrap:anywhere;overscroll-behavior:contain}.tytb-modal-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:9px;border-top:1px solid #495057;flex:0 0 auto}.tytb-modal-actions button{background:#343a40;color:#f8f9fa;border:1px solid #5c636a;border-radius:6px;padding:7px 10px;cursor:pointer}.tytb-modal-actions button.primary{background:#0d6efd;border-color:#0d6efd}.tytb-modal-actions button.danger{background:#a52834;border-color:#c63c49}.tytb-modal-actions button.warn{background:#806509;border-color:#a8840b}
 @media(max-width:900px){#tytb-panel{right:8px;top:4vh;width:calc(100vw - 16px);height:92vh;height:92dvh}.tytb-details-body .tytb-row>label{flex:1 1 220px}.tytb-row .grow{min-width:0}.tytb-table .title{min-width:240px}}
@@ -2231,6 +2874,24 @@ ${friendlyError(error)}`);
 @media(max-width:430px){.tytb-tab-label-long{display:none}.tytb-tab-label-short{display:inline}.tytb-update-long{display:none}.tytb-update-short{display:inline}#tytb-panel.tytb-has-update #tytb-version{display:none}.tytb-main{padding:5px}.tytb-box{padding:6px;margin-bottom:6px}.tytb-tabs{padding:5px;gap:4px}.tytb-tabs button{padding-left:6px!important;padding-right:6px!important}.tytb-details-body{padding:6px}.tytb-actions{gap:6px}.tytb-chapter-pager{gap:5px}.tytb-chapter-pager button{padding-left:7px!important;padding-right:7px!important}.tytb-modal-actions{flex-direction:column-reverse}.tytb-modal-actions button{width:100%;flex:none}.tytb-author-note{font-size:10.5px}.tytb-log-entry{grid-template-columns:47px 54px minmax(0,1fr);gap:4px}}
 @media(pointer:coarse){#tytb-panel button,.tytb-btn,#tytb-panel select,#tytb-panel input[type=number],.tytb-details>summary{min-height:42px}.tytb-chk{width:20px;height:20px}.tytb-close{min-width:42px}.tytb-file-picker{min-height:42px}}
 @media(prefers-reduced-motion:reduce){.tytb-author-name,.tytb-author-name::before,.tytb-author-name::after,.tytb-update-badge{animation:none!important}.tytb-author-name::before,.tytb-author-name::after{display:none}}
+#tytb-panel,#tytb-modal{--bg:#17191d;--surface:#1e2125;--field:#121418;--line:#343a40;--muted:#98a1aa;--accent:#2f7df6;--r:8px}
+#tytb-panel button,#tytb-panel .tytb-btn,#tytb-modal button{border:1px solid var(--line);border-radius:var(--r);background:#2a2e34;padding:7px 12px;font-weight:600}
+#tytb-panel button:hover,#tytb-panel .tytb-btn:hover,#tytb-modal button:hover{filter:brightness(1.15)}
+#tytb-panel :focus-visible,#tytb-modal :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+#tytb-panel button.primary,#tytb-panel .tytb-btn.primary,#tytb-modal button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+#tytb-panel button.danger{background:transparent;border-color:#c63c49;color:#ff8a93}
+#tytb-modal button.danger{background:#a52834;border-color:#c63c49}
+#tytb-panel button.warn,#tytb-modal button.warn{background:transparent;border-color:#a8840b;color:#ffd65c}
+#tytb-panel input,#tytb-panel select{border:1px solid var(--line);border-radius:var(--r);background:var(--field);padding:6px 9px}
+#tytb-panel .tytb-tabs{gap:4px;padding:0 10px}
+#tytb-panel .tytb-tabs button{background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--muted);padding:10px}
+#tytb-panel .tytb-tabs button.active{color:#fff;border-bottom-color:var(--accent)}
+#tytb-panel .tytb-box,#tytb-panel .tytb-details,#tytb-panel .tytb-table-wrap,#tytb-panel .tytb-queue,#tytb-panel .tytb-summary{border-color:var(--line);border-radius:var(--r);background:var(--surface)}
+#tytb-panel .tytb-box{padding:12px;margin-bottom:10px}
+#tytb-panel .tytb-details{margin-top:10px}
+#tytb-panel .tytb-table th{background:#262a30;color:var(--muted);font-weight:600}
+#tytb-panel .tytb-chk{accent-color:var(--accent)}
+#tytb-panel .tytb-progress{height:3px}
 `;
     document.head.appendChild(style);
 
@@ -2247,6 +2908,11 @@ ${friendlyError(error)}`);
         <div class="tytb-row"><label>Số bắt đầu <input id="tytb-upload-start" type="number" min="1" max="9999" value="1"></label><label>Hiển thị <select id="tytb-published"><option value="1" ${state.cfg.published==='1'?'selected':''}>Công khai</option><option value="0" ${state.cfg.published==='0'?'selected':''}>Riêng tư</option></select></label><span id="tytb-queue-count" class="tytb-hint">0 chương trong hàng chờ</span></div>
         <div class="tytb-actions"><button type="button" class="primary" data-action="upload-next">Đăng 10 chương</button><button type="button" class="primary" data-action="upload-all">Đăng tất cả</button></div>
         <details class="tytb-details"><summary>Tùy chọn đăng</summary><div class="tytb-details-body"><div class="tytb-row compact"><label><input id="tytb-parse-number" type="checkbox" ${state.cfg.parseNumberFromFilename?'checked':''}> Lấy số từ tên file</label><label><input id="tytb-single-upload" type="checkbox" ${state.cfg.singleUpload?'checked':''}> Đăng từng chương</label></div><div class="tytb-hint">TXT gộp sẽ tự tách theo dòng “Chương X: Tiêu đề”.</div></div></details>
+        <div class="tytb-chapter-pager" id="tytb-queue-pager" hidden>
+          <button type="button" id="tytb-queue-prev" data-action="queue-prev">‹ Trước</button>
+          <span class="tytb-chapter-page-info" id="tytb-queue-page-info"></span>
+          <button type="button" id="tytb-queue-next" data-action="queue-next">Sau ›</button>
+        </div>
         <div id="tytb-queue" class="tytb-queue"></div>
       </div>
     </section>
@@ -2262,7 +2928,7 @@ ${friendlyError(error)}`);
         </div></details>
         <details class="tytb-details"><summary>Giới hạn tải, tốc độ và giao diện</summary><div class="tytb-details-body">
           <div class="tytb-row"><label>Tối đa trang <input id="tytb-max-pages" type="number" value="${state.cfg.maxPages}" min="1" max="500"></label><label>Tối đa chương <input id="tytb-max-items" type="number" value="${state.cfg.maxItems}" min="1" max="20000"></label></div>
-          <div class="tytb-row"><label>Luồng đọc <input id="tytb-read-workers" type="number" value="${state.cfg.readWorkers}" min="1" max="8"></label><label>Luồng ghi <input id="tytb-write-workers" type="number" value="${state.cfg.writeWorkers}" min="1" max="4"></label><label>Nghỉ ghi <input id="tytb-write-delay" type="number" value="${state.cfg.writeDelay}" min="50" max="2000"> ms</label></div><div class="tytb-hint">Tải danh sách chương dùng tối đa 4 luồng để che thời gian chờ server nhưng vẫn giữ giới hạn nhịp GET toàn cục; trang lỗi chỉ được retry riêng tối đa 2 vòng.</div>
+          <div class="tytb-row"><label>Luồng đọc <input id="tytb-read-workers" type="number" value="${state.cfg.readWorkers}" min="1" max="8"></label><label>Luồng ghi <input id="tytb-write-workers" type="number" value="${state.cfg.writeWorkers}" min="1" max="4"></label><label>Nghỉ ghi <input id="tytb-write-delay" type="number" value="${state.cfg.writeDelay}" min="${defaults.writeDelay}" max="2000"> ms</label></div><div class="tytb-hint">Khoảng nghỉ ghi tối thiểu ${defaults.writeDelay} ms. Khi TYT giới hạn yêu cầu, script tạm dừng và giảm tốc. Tải danh sách dùng tối đa 4 luồng và thử lại trang lỗi tối đa 2 vòng.</div>
           <div class="tytb-row"><label>Rộng panel desktop <input id="tytb-panel-width" type="number" value="${clamp(state.cfg.panelWidth,720,1400)}" min="720" max="1400"> px</label><button type="button" data-action="save-settings">Lưu</button><button type="button" data-action="check-update">Kiểm tra cập nhật</button></div><div class="tytb-hint">Tự kiểm tra bản mới khi khởi động; kết quả được lưu 30 phút để tránh gọi GitHub liên tục.</div>
         </div></details>
       </div>
@@ -2271,8 +2937,10 @@ ${friendlyError(error)}`);
     </section>
 
     <section class="tytb-tab" data-pane="earning">
-      <div class="tytb-box"><div class="tytb-actions"><button type="button" data-action="earning-selected">Truyện đang chọn</button><button type="button" class="primary" data-action="earning-all">Tất cả truyện</button><button type="button" class="warn tytb-btn" data-action="withdraw-all">Chuyển thưởng</button><button type="button" data-action="earning-clear">Xóa bảng</button></div><div id="tytb-earning-summary" class="tytb-hint">Chưa có dữ liệu.</div></div>
-      <div class="tytb-table-wrap tytb-earning-wrap"><table id="tytb-earning-table" class="tytb-table"><thead><tr><th>Truyện</th>${earningCols.map(([,t])=>`<th>${t}</th>`).join('')}<th>Chuyển</th><th>Ghi chú</th></tr></thead><tbody id="tytb-earning-body"></tbody></table></div>
+      <div class="tytb-box"><div class="tytb-actions"><button type="button" data-action="earning-selected">Truyện đang chọn</button><button type="button" class="primary" data-action="earning-all">Tất cả truyện</button><button type="button" class="warn tytb-btn" data-action="withdraw-all">Chuyển thưởng</button><button type="button" data-action="earning-clear">Xóa bảng</button></div></div>
+      <div id="tytb-earning-summary" class="tytb-summary"></div>
+      <div class="tytb-table-wrap tytb-earning-wrap"><table id="tytb-earning-table" class="tytb-table"><thead><tr><th title="Rating cạnh tên truyện: doanh thu quảng cáo / lượt quảng cáo (đ/lượt). Đỏ: ≤ 6; vàng: > 6 đến 9; xanh lục: > 9.">Truyện</th>${earningCols.map(([,t])=>`<th>${t}</th>`).join('')}<th title="Trạng thái chuyển thưởng">Chuyển</th></tr></thead><tbody id="tytb-earning-body"></tbody><tfoot id="tytb-earning-foot"></tfoot></table></div>
+      <details class="tytb-details"><summary>Lịch sử chuyển tiền (<span id="tytb-history-count">0</span>)</summary><div class="tytb-details-body tytb-table-wrap"><table class="tytb-table"><thead><tr><th>Thời điểm</th><th>Truyện</th><th>Số tiền</th><th>Trạng thái</th></tr></thead><tbody id="tytb-history-body"></tbody></table></div></details>
     </section>
   </div>
   <div class="tytb-foot"><div class="tytb-statusline"><span id="tytb-status">Sẵn sàng.</span><span id="tytb-progress-text">0%</span><button id="tytb-cancel" type="button" disabled>Hủy</button></div><div class="tytb-progress"><div id="tytb-progress-bar"></div></div><details class="tytb-log-details"><summary>Nhật ký hoạt động</summary><div class="tytb-log-head"><button type="button" id="tytb-copy-log">Sao chép</button><button type="button" id="tytb-clear-log">Xóa</button></div><div id="tytb-log" class="tytb-log" aria-live="polite"></div></details><div class="tytb-author-note">Script được viết bởi <a class="tytb-author-name" data-text="${escHtml(SCRIPT_INFO.authorName)}" href="${escHtml(SCRIPT_INFO.authorProfileUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(SCRIPT_INFO.authorName)}</a> - ${escHtml(SCRIPT_INFO.authorMessage)}</div></div>
@@ -2280,6 +2948,7 @@ ${friendlyError(error)}`);
 <div id="tytb-modal" class="tytb-modal"><div class="tytb-modal-card"><div class="tytb-modal-title"></div><div class="tytb-modal-text"></div><div class="tytb-modal-actions"></div></div></div>`);
 
     bindUI();
+    renderEarnings();
     const current = currentStoryIdFromUrl();
     if (current) { state.storyId = current; state.storyTitle = current; }
     renderChapters();
@@ -2304,6 +2973,7 @@ ${friendlyError(error)}`);
     document.querySelector('#tytb-clear-log').onclick = () => clearActivityLog();
     document.querySelector('#tytb-cancel').onclick = () => {
       state.cancelled = true;
+      for (const finish of sleepers) finish();
       for (const request of [...state.activeRequests]) {
         try { request.abort(); } catch (_) {}
       }
@@ -2328,30 +2998,24 @@ ${friendlyError(error)}`);
 
       await runTask('Đọc và tách TXT', async () => {
         const expanded = [];
-        for (let i = 0; i < picked.length; i++) {
-          if (state.cancelled) throw new Error('Đã hủy.');
-          const file = picked[i];
-          setStatus(`Đọc và tách TXT: ${i + 1}/${picked.length} — ${file.name}`);
-          const items = await expandTxtForUpload(file, (pct, stage) => {
-            setProgress(i * 100 + pct, picked.length * 100);
-            setStatus(`${file.name}: ${stage} (${pct}%)`);
-          });
-          expanded.push(...items);
+        for await (const { file, data: items } of parseLocalFiles(picked, true)) {
+          for (const item of items) expanded.push(item);
           debugLog(`${file.name}: đã đọc ${items.length} chương.`);
         }
 
-        state.files.push(...expanded);
         const seen = new Set();
-        state.files = state.files.filter(f => {
+        const numbers = new Map();
+        state.files = state.files.concat(expanded).filter(f => {
           const source = f.__tytbSourceName || '';
           const number = f.__tytbChapterNumber || '';
           const k = `${f.name}|${f.size}|${f.lastModified}|${source}|${number}`;
           if (seen.has(k)) return false;
           seen.add(k);
+          numbers.set(f, Number(f.__tytbChapterNumber ?? filenameNumber(f.name)));
           return true;
         }).sort((a,b) => {
-          const an = Number(a.__tytbChapterNumber ?? filenameNumber(a.name));
-          const bn = Number(b.__tytbChapterNumber ?? filenameNumber(b.name));
+          const an = numbers.get(a);
+          const bn = numbers.get(b);
           if (Number.isInteger(an) && Number.isInteger(bn) && an !== bn) return an - bn;
           return naturalCompare(a.name, b.name);
         });
@@ -2361,7 +3025,7 @@ ${friendlyError(error)}`);
         log(`Đã thêm ${expanded.length} chương vào hàng chờ từ ${picked.length} file TXT.`, 'success');
       });
     };
-    document.querySelector('#tytb-queue').onclick = e => { const b=e.target.closest('[data-remove-file]'); if(b){state.files.splice(Number(b.dataset.removeFile),1);renderQueue();} };
+    document.querySelector('#tytb-queue').onclick = e => { const b=e.target.closest('[data-remove-file]'); if(b && !state.busy){state.files.splice(Number(b.dataset.removeFile),1);renderQueue();} };
     document.querySelector('#tytb-chapter-body').onclick = e => {
       const checkbox = e.target.closest('input.tytb-chk');
       if (!checkbox) return;
@@ -2377,16 +3041,11 @@ ${friendlyError(error)}`);
         const from = Math.min(anchorIndex, currentIndex);
         const to = Math.max(anchorIndex, currentIndex);
         for (let i = from; i <= to; i++) state.chapters[i].selected = checked;
-        renderChapters();
+        syncChapterSelection();
         debugLog(`Đã ${checked ? 'chọn' : 'bỏ chọn'} ${to - from + 1} chương bằng Shift.`);
       } else {
         state.chapters[currentIndex].selected = checked;
-        const info = document.querySelector('#tytb-chapter-info');
-        const m = state.chapterMeta;
-        const selectedCount = state.chapters.reduce((count, ch) => count + (ch.selected ? 1 : 0), 0);
-        if (info) info.textContent = m
-          ? `${state.chapters.length} chương | đã chọn ${selectedCount} | trang nguồn ${m.loadedPages}/${m.detectedPages}${m.complete ? '' : ' | CHƯA TẢI ĐỦ'}${m.countMismatch ? ` | bộ đếm web: ${m.expected}` : ''}`
-          : `${state.chapters.length} chương | đã chọn ${selectedCount}`;
+        renderChapterInfo();
       }
       state.lastChapterSelectionIndex = currentIndex;
     };
@@ -2406,21 +3065,23 @@ ${friendlyError(error)}`);
         'load-stories':()=>runTask('Nạp danh sách truyện',loadStories),
         'open-story':()=>{if(state.storyId)window.open(`/mystory/${state.storyId}/`,'_blank');},
         'clear-queue':()=>{state.files=[];renderQueue();},
+        'queue-prev':()=>renderQueue(state.queuePage - 1),
+        'queue-next':()=>renderQueue(state.queuePage + 1),
         'upload-next':()=>runTask('Đăng 10 chương tiếp',()=>uploadFiles(false)),
         'upload-all':()=>runTask('Đăng tất cả',()=>uploadFiles(true)),
         'earning-selected':()=>runTask('Tải doanh thu truyện đang chọn',()=>loadEarnings(false)),
         'earning-all':()=>runTask('Tải doanh thu tất cả',()=>loadEarnings(true)),
         'withdraw-all':()=>runTask('Chuyển thưởng về tài khoản',withdrawAll),
-        'earning-clear':()=>{state.earnings.clear();state.wallet=null;renderEarnings();},
+        'earning-clear':()=>{state.earnings.clear();state.wallet=null;state.walletAt=0;renderEarnings();},
         'open-chapters':()=>{if(state.storyId)window.open(`/mystory/${state.storyId}/chapters`,'_blank');},
         'load-chapters':()=>{readSettingsFromUI();runTask('Tải danh sách chương',loadChapters);},
         'chapter-prev':()=>setChapterViewPage(state.chapterViewPage - 1),
         'chapter-next':()=>setChapterViewPage(state.chapterViewPage + 1),
         'check-update':()=>checkForUpdates({ force: true, userInitiated: true }),
         'install-update':()=>openUpdateInstaller(),
-        'select-all':()=>{state.chapters.forEach(x=>{x.selected=true;});state.lastChapterSelectionIndex=null;renderChapters();},
-        'select-none':()=>{state.chapters.forEach(x=>{x.selected=false;});state.lastChapterSelectionIndex=null;renderChapters();},
-        'select-invert':()=>{state.chapters.forEach(x=>{x.selected=!x.selected;});state.lastChapterSelectionIndex=null;renderChapters();},
+        'select-all':()=>{state.chapters.forEach(x=>{x.selected=true;});state.lastChapterSelectionIndex=null;syncChapterSelection();},
+        'select-none':()=>{state.chapters.forEach(x=>{x.selected=false;});state.lastChapterSelectionIndex=null;syncChapterSelection();},
+        'select-invert':()=>{state.chapters.forEach(x=>{x.selected=!x.selected;});state.lastChapterSelectionIndex=null;syncChapterSelection();},
         'delete':()=>runTask('Xóa chương',deleteChapters),
         'renumber':()=>{readSettingsFromUI();runTask('Đánh số lại',renumberChapters);},
         'rename-reset':()=>{document.querySelector('#tytb-rename-template').value='Chương {num}: {tail}';},
